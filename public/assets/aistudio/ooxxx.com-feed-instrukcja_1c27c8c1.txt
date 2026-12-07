@@ -1,0 +1,91 @@
+Params definition.
+
+Fetch videos mode:
+
+promo - `promo` get parameter added to website link and embed link [default - empty]
+
+source - `promo` get parameter added to website link and embed link [default - empty]
+
+link_args - additional get parameters to add to links. (param1:value1,param2:value2 ...  >>> ?param1=value1&param2=value2 ...). Compatible with `promo` parameter [default - empty]
+
+only_hd - if set - fetch only HD videos [default unset]
+
+feed_format - output feed format. Available values: csv, kvs, kvs52 (kvs v5.2+ format), streamrotator, json1 [default - csv]
+
+max_screenshots - limit screenshots count to this number. [default - unset (fetch all available screenshots)]
+max_screenshots_tl - limit timeline screenshots count to this number. [default - 10]
+
+screenshot_format - get screenshot sources if set to `source` or available resized format if unset or!=`source`. [default - unset]
+
+resize_from_source - resize main screenshot resized from source to requested screenshot_format size [default - unset]
+    example: /api/videos_feed2.php?screenshot_format=512x288&resize_from_source=1&csv_columns=id|main_screenshot
+
+days - fetch videos with today minus days post date [default - unset]
+
+limit or l - fetch this number of videos per page [default - 100, 100500000 if days defined]
+page or p - get this number page of feed [default - 1]
+
+tag or tags - fetch content matching tags or search string, passed with this param. Comma separated values or search phrase [default - unset]
+tags_mode - tags match mode parameter. Only makes sense if provided several tags in `tag` param
+  available options are `or` will match any of provided tags, `and` - match all of provided tags [default - or]
+
+  NOTICE: You can use wildcard at the end of tag (only when tags_mode=or), Example tags=stief* - will match stiefmutter stiefson... and so on. Useful for non-english tags
+  NOTICE: You can use 2+ word tags - Example: tags=teen anal,milf redhead - will match exact teen anal OR milf redhead
+  NOTICE: If you provide multi word tag, any combination of 2 words will be matched : tags=anal blowjob teen. This will match anal blowjob OR anal teen OR blowjob teen and so on.
+  NOTICE: You can use negated tags (only when tags_mode=or) Example <<tags=anal,brunette,teen,!indian,!desi,!sri lanka*>> - will fetch anal brunette teen content but not indian-related
+          Also you can use only exclude tags, for example if U need non-indian videos use tag=*,!indian,!desi,!bhabhi...
+
+search_no_desc - dont search tags in description. Set to any value to enable [default - unset]
+search_no_cats - dont search tags in categories. Set to any value to enable [default - unset]
+search_no_models - dont search tags in models. Set to any value to enable [default - unset]
+search_no_cs - dont search tags in content_sources. Set to any value to enable [default - unset]
+
+cens - censore titles (replace prohibited words). Has no efffect if ther's no mapping array in site config [default - unset]
+
+min_duration - minimum duration of fetched videos, seconds [default - unset]
+max_duration - maximum duration of fetched videos, seconds [default - unset]
+
+player_width - embed player iframe width, pixels [default - 640]
+player_height - embed player iframe height, pixels [default - 360]
+
+min_id - filter out videos having ids lesser than value of this (video forcibly sorted by id asc if min_id specified) [default - unset]
+max_id - filter out videos having ids greater than value of this (video forcibly sorted by id desc if max_id specified) [default - unset]
+
+orientation - orientation of fetched content (if tube support content orientations)
+  available options - `str`=`straight`, `gay`, `she`=`shemale`=`transsexual` [default - unset]
+
+sorting - content sorting param. Avaiable options: `id`, `post_date`, `rating`, `popularity`, `popularity_day`, `popularity_week`, `popularity_month`, `duration` [default - post_date descending]
+
+categories - comma separated categories of fetched content [default - unset]
+categories_mode - categories match mode parameter. Only makes sense if provided several categories in `categories` param
+  available options are `or` will match any of provided categories, `and` - match all of provided categories [default - or]
+
+content_source - fetch content of this content source [default - unset]
+content_source_group - fetch content of this content source group ALL content sources. If defined - overrides content_sources param [default - unset]
+only_sponsored - fetch only content with content source (sponsored) except usersupload source [default - unset]
+  exclude_cs - comma separated exclude content_source_ids
+no_usersupload - dont fetch content uploaded by users [default - unset]
+
+
+csv_columns - pipe-separated column names to fetch. Makes sense only for csv format.
+  if screenshots_prefix requested, so main_screenshot and screenshots will be filled in prefix mode, full url otherwise
+  available columns: id|title|dir|description|link|video_url||duration|resolution|rating|video_viewed|popularity|post_date|post_dateonly|categories|categories_jp|categories_de|categories_pt|categories_it|categories_fr|categories_es|categories_ru|categories_cn|categories_nl|categories_pl|models|tags|content_source|username|screenshots_prefix|main_screenshot|preview_screenshot|main_screenshot_number|screenshots|screenshots_tl|preview_url|embed|embed_url|is_premium|is_hd|is_vr|is_userupload|payperclip|payperview|haspreview|price|studio
+  [default - id|title|description|post_date|content_source|link|categories|models|duration|embed|main_screenshot|preview_url]
+  You can set static fields like "some_value" ...&csv_columns="some_value"
+  You can rename csv column title, for example ...&csv_columns="UniqueID":id ...
+  You can set csv column title even for static value: ...&csv_columns="Field name":"value"
+csv_separator - name of param explain itself [default - |]
+
+future_updates - fetch videos not posted on site yet. This is only for testing puposes.
+
+Fetch deleted mode (action=get_deleted). Only csv format:
+limit or l - fetch this number of videos ordered by deleted_date descending [default - 100500000]
+csv_columns - pipe-separated column names to fetch. Available and default - id|link
+days - fetch deleted videos with today minus days deleted_date [default - unset]
+feed_format - set `streamrotator` for streamrotator output
+
+Examples:
+https://ooxxx.com/api/videos_feed.php?days=7 - get content added last 7 days formatted as csv, with default columns (id|title|description|post_date|content_source|link|categories|models|duration|embed|main_screenshot|preview_url)
+https://ooxxx.com/api/videos_feed.php?days=7&limit=100&page=1 - you can grab paged output limited to 'limit' records per page
+https://ooxxx.com/api/videos_feed.php?days=7&csv_columns=id|title|"STATIC VALUE"|embed ...  - static field example
+https://ooxxx.com/api/videos_feed.php?action=get_deleted&days=7

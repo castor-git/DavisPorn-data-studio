@@ -1,0 +1,6 @@
+{
+  "name": "Eporner Data Studio",
+  "description": "Strumieniowe studio importu, mapowania i eksploracji danych dla Eporner API v2 oraz feedów CSV, RSS i Removal lists z bazą Cloud SQL i narzędziami analizy Gemini.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
