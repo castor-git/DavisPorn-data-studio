@@ -9,9 +9,10 @@ import {SmartTableColumnsButton, SmartTableTh} from './common/SmartTableControls
 
 interface LogViewerProps {
   onNotify: (msg: string, type: 'ok' | 'err' | 'info') => void;
+  compact?: boolean;
 }
 
-export function LogViewer({onNotify}: LogViewerProps) {
+export function LogViewer({onNotify, compact = false}: LogViewerProps) {
   const [logs, setLogs] = useState<ImportLogRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [clearing, setClearing] = useState(false);
@@ -69,27 +70,27 @@ export function LogViewer({onNotify}: LogViewerProps) {
       {
         key: 'status_id',
         label: 'Status / ID',
-        defaultWidth: 140,
+        defaultWidth: 130,
         sortValue: (l) => `${l.status}:${l.job_id}`,
       },
       {
         key: 'endpoint',
         label: 'Źródło / Endpoint',
-        defaultWidth: 230,
+        defaultWidth: 210,
         sortValue: (l) => l.feed_label || deriveFeedLabel(l.endpoint, l.params_json) || l.endpoint,
       },
-      {key: 'mode', label: 'Tryb', defaultWidth: 100},
-      {key: 'fetched_count', label: 'Odczyt', defaultWidth: 85, align: 'right'},
-      {key: 'inserted_count', label: 'Dodane', defaultWidth: 85, align: 'right'},
-      {key: 'updated_count', label: 'Zaktualizowane', defaultWidth: 120, align: 'right'},
-      {key: 'skipped_count', label: 'Pominięte', defaultWidth: 95, align: 'right'},
+      {key: 'mode', label: 'Tryb', defaultWidth: 90},
+      {key: 'fetched_count', label: 'Odczyt', defaultWidth: 75, align: 'right'},
+      {key: 'inserted_count', label: 'Dodane', defaultWidth: 75, align: 'right'},
+      {key: 'updated_count', label: 'Zaktualizowane', defaultWidth: 105, align: 'right'},
+      {key: 'skipped_count', label: 'Pominięte', defaultWidth: 85, align: 'right'},
       {
         key: 'started_at',
         label: 'Czas / Błędy',
-        defaultWidth: 220,
+        defaultWidth: 190,
         sortValue: (l) => l.started_at || '',
       },
-      {key: 'actions', label: 'Akcja', defaultWidth: 75, align: 'right', sortable: false},
+      {key: 'actions', label: 'Akcja', defaultWidth: 65, align: 'right', sortable: false},
     ],
     [],
   );
@@ -135,21 +136,23 @@ export function LogViewer({onNotify}: LogViewerProps) {
   const finishedLogsCount = logs.filter((l) => l.status !== 'running' && l.status !== 'queued').length;
 
   return (
-    <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
+    <section className={`rounded-xl border border-slate-200 bg-white shadow-sm ${compact ? 'p-3' : 'p-5'}`}>
+      <div className={`flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 ${compact ? 'pb-2.5' : 'pb-4'}`}>
         <div className="flex items-center gap-2">
-          <Terminal className="h-5 w-5 text-blue-600" />
+          <Terminal className={`${compact ? 'h-4 w-4' : 'h-5 w-5'} text-blue-600`} />
           <div>
-            <h2 className="text-base font-semibold text-slate-900">LogViewer — Dziennik w czasie rzeczywistym</h2>
-            <p className="text-xs text-slate-500">
-              Monitoruj statusy przetworzonych plików CSV, feedów i zadań importu z informacjami o błędach wierszy.
-            </p>
+            <h2 className={`${compact ? 'text-xs' : 'text-base'} font-semibold text-slate-900`}>LogViewer — Dziennik w czasie rzeczywistym</h2>
+            {!compact && (
+              <p className="text-xs text-slate-500">
+                Monitoruj statusy przetworzonych plików CSV, feedów i zadań importu z informacjami o błędach wierszy.
+              </p>
+            )}
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs">
-            <span className="text-slate-600">Auto-odświeżanie:</span>
+          <div className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs">
+            <span className="text-slate-600">Auto:</span>
             <input
               type="checkbox"
               checked={autoRefresh}
@@ -159,15 +162,15 @@ export function LogViewer({onNotify}: LogViewerProps) {
           </div>
 
           {confirmClear ? (
-            <div className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs">
-              <span className="font-medium text-rose-800">Usunąć {finishedLogsCount} zakończonych?</span>
+            <div className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1 text-xs">
+              <span className="font-medium text-rose-800">Usunąć {finishedLogsCount}?</span>
               <button
                 type="button"
                 disabled={clearing}
                 onClick={() => void handleClearLogs('finished')}
                 className="rounded bg-rose-600 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-rose-700 disabled:opacity-50 cursor-pointer"
               >
-                {clearing ? 'Czyszczenie...' : 'Potwierdź'}
+                {clearing ? '...' : 'Tak'}
               </button>
               <button
                 type="button"
@@ -183,10 +186,10 @@ export function LogViewer({onNotify}: LogViewerProps) {
               type="button"
               disabled={finishedLogsCount === 0 || clearing}
               onClick={() => setConfirmClear(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-40 cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-40 cursor-pointer"
             >
               <Trash2 className="h-3.5 w-3.5" />
-              Wyczyść logi
+              <span>Wyczyść</span>
             </button>
           )}
 
@@ -194,42 +197,41 @@ export function LogViewer({onNotify}: LogViewerProps) {
             type="button"
             disabled={loading}
             onClick={() => void fetchLogs()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Odśwież
+            <span>Odśwież</span>
           </button>
         </div>
       </div>
 
       {/* Filter and Search Bar */}
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="relative flex-1 min-w-[220px]">
-          <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+      <div className={`flex flex-wrap items-center justify-between gap-2 ${compact ? 'mt-2.5' : 'mt-4'}`}>
+        <div className="relative flex-1 min-w-[180px]">
+          <Search className="absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
           <input
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Szukaj po źródle, endpointcie, ID zadania lub błędzie..."
-            className="w-full rounded-lg border border-slate-300 bg-white py-2 pl-9 pr-3 text-xs text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
+            placeholder="Szukaj po źródle, ID zadania..."
+            className="w-full rounded-md border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
           />
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs font-medium text-slate-600">Status:</span>
           <select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
-            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800 focus:border-blue-500 focus:outline-none"
+            className="rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-800 focus:border-blue-500 focus:outline-none"
           >
             <option value="all">Wszystkie statusy</option>
-            <option value="completed">Ukończone (Sukces)</option>
-            <option value="running">W toku (Running)</option>
+            <option value="completed">Ukończone</option>
+            <option value="running">W toku</option>
             <option value="queued">W kolejce</option>
-            <option value="failed">Błędy (Failed)</option>
+            <option value="failed">Błędy</option>
             <option value="cancelled">Anulowane</option>
           </select>
-          <SmartTableColumnsButton table={logsTable} />
+          <SmartTableColumnsButton table={logsTable} compact />
         </div>
       </div>
 

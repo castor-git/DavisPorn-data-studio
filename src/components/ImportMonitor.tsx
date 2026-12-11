@@ -42,6 +42,7 @@ export interface ImportMonitorProps {
   trackedJobId?: string | null;
   refreshSignal?: number;
   onOpenQueue?: () => void;
+  compact?: boolean;
 }
 
 export function ImportMonitor({
@@ -49,6 +50,7 @@ export function ImportMonitor({
   trackedJobId = null,
   refreshSignal = 0,
   onOpenQueue,
+  compact = false,
 }: ImportMonitorProps) {
   const [jobs, setJobs] = useState<JobState[]>([]);
   const [paused, setPaused] = useState(false);
@@ -222,10 +224,10 @@ export function ImportMonitor({
 
   return (
     <section className="overflow-hidden rounded-lg border border-slate-200 bg-white">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-slate-50/70 px-5 py-3.5">
-        <div className="flex items-center gap-2.5">
+      <div className={`flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/70 ${compact ? 'px-3 py-2' : 'px-5 py-3.5'}`}>
+        <div className="flex items-center gap-2">
           <Activity
-            className={`h-4 w-4 shrink-0 ${
+            className={`${compact ? 'h-3.5 w-3.5' : 'h-4 w-4'} shrink-0 ${
               failedCount > 0 || apiError
                 ? 'text-rose-600'
                 : runningCount > 0
@@ -234,24 +236,20 @@ export function ImportMonitor({
             }`}
           />
           <div>
-            <h2 className="text-sm font-semibold text-slate-900">ImportMonitor — Aktywne zadania na żywo</h2>
-            <p className="mt-0.5 text-xs text-slate-500 tabular-nums">
-              W trakcie: <strong className="text-slate-800">{runningCount}</strong>
-              <span aria-hidden="true"> · </span>
-              W kolejce: <strong className="text-slate-800">{queuedCount}</strong>
-              {failedCount > 0 && (
-                <>
-                  <span aria-hidden="true"> · </span>
-                  <span className="font-medium text-rose-700">Błędy sesji: {failedCount}</span>
-                </>
-              )}
-              {paused && (
-                <>
-                  <span aria-hidden="true"> · </span>
-                  <span className="font-semibold text-amber-700">Kolejka wstrzymana</span>
-                </>
-              )}
-            </p>
+            <h2 className={`${compact ? 'text-xs' : 'text-sm'} font-semibold text-slate-900`}>ImportMonitor — Zadania na żywo</h2>
+            {!compact && (
+              <p className="mt-0.5 text-xs text-slate-500 tabular-nums">
+                W trakcie: <strong className="text-slate-800">{runningCount}</strong>
+                <span aria-hidden="true"> · </span>
+                W kolejce: <strong className="text-slate-800">{queuedCount}</strong>
+                {failedCount > 0 && (
+                  <>
+                    <span aria-hidden="true"> · </span>
+                    <span className="font-medium text-rose-700">Błędy: {failedCount}</span>
+                  </>
+                )}
+              </p>
+            )}
           </div>
         </div>
 

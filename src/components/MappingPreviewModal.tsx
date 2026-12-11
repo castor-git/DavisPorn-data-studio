@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import {useEffect, useMemo, useRef, useState} from 'react';
 import type {MappingRule, PreviewResult, SchemaColumn} from '../types';
+import {apiFetch} from '../api';
 import {
   buildColumnMappingSimulationSummary,
   buildRowMappingSimulation,
@@ -28,7 +29,13 @@ import {
 import {type SmartColumnDef, useSmartTable} from '../utils/useSmartTable';
 import {SmartTableColumnsButton, SmartTableTh} from './common/SmartTableControls';
 
-export type MappingModalViewTab = 'source_fields' | 'row_mapping' | 'db_table' | 'columns_schema' | 'raw_json_inspector';
+export type MappingModalViewTab =
+  | 'source_fields'
+  | 'row_mapping'
+  | 'db_table'
+  | 'columns_schema'
+  | 'raw_json_inspector'
+  | 'tag_category_test';
 
 export interface MappingPreviewModalProps {
   open: boolean;
