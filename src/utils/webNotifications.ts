@@ -1,5 +1,6 @@
 import type {JobState} from '../types';
-import {formatMonitorEndpoint} from './importMonitorUtils';
+import {formatUiErrorMessage} from './apiErrorFormat';
+import {formatJobFeedName} from './importMonitorUtils';
 
 export const WEB_NOTIFICATIONS_PREF_KEY = 'eporner_web_notifications_enabled';
 
@@ -71,10 +72,11 @@ export function formatImportJobWebNotificationPayload(job: JobState): {
   body: string;
   tag: string;
 } {
-  const sourceLabel = formatMonitorEndpoint(job.endpoint);
+  const sourceLabel = formatJobFeedName(job);
   const shortId = job.job_id.slice(0, 8);
   if (job.status === 'failed') {
-    const errText = job.error_message ? ` — ${job.error_message.slice(0, 140)}` : '';
+    const cleanErr = formatUiErrorMessage(job.error_message);
+    const errText = cleanErr ? ` — ${cleanErr.slice(0, 140)}` : '';
     return {
       title: `Błąd importu #${shortId}`,
       body: `${sourceLabel}${errText}`,

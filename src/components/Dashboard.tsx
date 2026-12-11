@@ -11,7 +11,6 @@ import {
   FileText,
   Minus,
   RefreshCw,
-  Rss,
   ShieldCheck,
   TrendingDown,
   TrendingUp,
@@ -39,30 +38,56 @@ import {
   YAxis,
 } from 'recharts';
 import {apiFetch} from '../api';
-import type {AnalyticsDashboardDto, FeedHealthResponseDto} from '../types';
+import type {AnalyticsDashboardDto, FeedHealthResponseDto, JobState} from '../types';
+import {formatUiErrorMessage} from '../utils/apiErrorFormat';
 import {
   buildActiveFeedsBreakdown,
   buildDailyRateChartSeries,
+  buildJobsPerformanceLast7Days,
+  buildMappingEffectivenessLast30Days,
+  buildRealtime24hSummary,
   buildSourceVolumeSeries,
   buildVideoDistributionData,
   calculateDailyImportSummary,
   computeImportForecast7Days,
   type DailyImportChartPoint,
+  DASHBOARD_AUTO_REFRESH_OPTIONS,
+  type DashboardAutoRefreshSec,
   detectFeedConnectionAlerts,
   type ForecastTimelinePoint,
+  formatAutoRefreshIntervalLabel,
   formatShortCalendarDate,
+  type JobsPerformanceDayPoint,
+  type MappingEffectivenessDayPoint,
+  readStoredDashboardAutoRefresh,
+  writeStoredDashboardAutoRefresh,
 } from '../utils/dashboardMetrics';
+import {DatabaseHealthCheck} from './DatabaseHealthCheck.tsx';
+import {ErrorBoundary} from './ErrorBoundary.tsx';
+import {ApiEventLogsPanel} from './dashboard/ApiEventLogsPanel.tsx';
+import {ApiStatusAndTokensPanel, type ApiStatusTelemetryDto} from './dashboard/ApiStatusAndTokensPanel.tsx';
+import {DailyImportAndRatingTrendsChart} from './dashboard/DailyImportAndRatingTrendsChart.tsx';
+import {ImportsBySourceTimelineChart} from './dashboard/ImportsBySourceTimelineChart.tsx';
+import {SourceAvgDurationChart} from './dashboard/SourceAvgDurationChart.tsx';
+import {SourceVolumeAndRatingChart} from './dashboard/SourceVolumeAndRatingChart.tsx';
+import {TagCloudCard} from './dashboard/TagCloudCard.tsx';
+import {RealtimeImportWidgets} from './dashboard/RealtimeImportWidgets.tsx';
+import {SystemKpiCards} from './dashboard/SystemKpiCards.tsx';
+import {WeeklyImportsBarChart} from './dashboard/WeeklyImportsBarChart.tsx';
 import {
   buildDashboardComplianceReport,
   exportDashboardReportJson,
   exportDashboardReportPdf,
 } from '../utils/dashboardReport';
+import {type SmartColumnDef, useSmartTable} from '../utils/useSmartTable';
+import {SmartTableColumnsButton, SmartTableTh} from './common/SmartTableControls';
 
 export interface DashboardProps {
   onNotify: (msg: string, type: 'ok' | 'err' | 'info') => void;
   onGoToImport: () => void;
-  onGoToDatabase: () => void;
+  onGoToDatabase: (tagOrSource?: string) => void;
   onGoToQueue: () => void;
+  onGoToAdmin?: () => void;
 }
 
 type RateViewMode = 'imported' | 'throughput';
@@ -194,16 +219,128 @@ function DailyRateTooltip({
   );
 }
 
+function JobsPerformanceTooltip({
+  active,
+  payload,
+}: {
+  active?: boolean;
+  payload?: Array<{payload: JobsPerformanceDayPoint}>;
+}) {
+  if (!active || !payload?.length) return null;
+  const d = payload[0].payload;
+  return (
+    <div className="rounded-lg border border-slate-200 bg-white p-3 text-xs shadow-md">
+      <p className="font-semibold text-slate-900">
+        {d.date} ({d.weekdayLabel})
+      </p>
+      <div className="mt-1.5 space-y-1 tabular-nums text-slate-700">
+        <p className="flex items-center justify-between gap-4">
+          <span>Zaimportowane wideo:</span>
+          <strong className="font-mono text-slate-900">{d.importedTotal.toLocaleString('pl-PL')}</strong>
+        </p>
+        <p className="flex items-center justify-between gap-4">
+          <span>Dodane (nowe):</span>
+          <strong className="font-mono text-blue-700">{d.inserted.toLocaleString('pl-PL')}</strong>
+        </p>
+        <p className="flex items-center justify-between gap-4">
+          <span>Zaktualizowane:</span>
+          <strong className="font-mono text-emerald-700">{d.updated.toLocaleString('pl-PL')}</strong>
+        </p>
+        <p className="flex items-center justify-between gap-4 border-t border-slate-100 pt-1 text-[11px] text-slate-500">
+          <span>Zadania (/api/jobs):</span>
+          <span className="font-mono">
+            {d.jobsCount} (ukończ.: {d.completedJobs}
+            {d.failedJobs > 0 ? `, błędy: ${d.failedJobs}` : ''})
+          </span>
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function MappingEffectivenessTooltip({
+  active,
+  payload,
+}: {
+  active?: boolean;
+  payload?: Array<{payload: MappingEffectivenessDayPoint}>;
+}) {
+  if (!active || !payload?.length) return null;
+  const d = payload[0].payload;
+  return (
+    <div className="rounded-lg border border-slate-200 bg-white p-3 text-xs shadow-md">
+      <p className="font-semibold text-slate-900">{d.date}</p>
+      <div className="mt-1.5 space-y-1 tabular-nums text-slate-700">
+        <p className="flex items-center justify-between gap-4">
+          <span>Poprawnie zmapowane:</span>
+          <strong className="font-mono text-emerald-700">{d.validCount.toLocaleString('pl-PL')}</strong>
+        </p>
+        <p className="flex items-center justify-between gap-4">
+          <span>Błędy / odrzucone:</span>
+          <strong className="font-mono text-rose-700">{d.errorCount.toLocaleString('pl-PL')}</strong>
+        </p>
+        {(d.rejectionErrors > 0 || d.skippedCount > 0) && (
+          <p className="flex items-center justify-between gap-4 text-[11px] text-slate-500">
+            <span>odrzucenia DDL / pominięte:</span>
+            <span className="font-mono">
+              {d.rejectionErrors.toLocaleString('pl-PL')} / {d.skippedCount.toLocaleString('pl-PL')}
+            </span>
+          </p>
+        )}
+        <p className="flex items-center justify-between gap-4 border-t border-slate-100 pt-1">
+          <span>Skuteczność dnia:</span>
+          <strong className="font-mono text-slate-900">
+            {d.effectivenessPct !== null ? `${d.effectivenessPct}%` : '—'}
+          </strong>
+        </p>
+      </div>
+    </div>
+  );
+}
+
+const dashboardMemoryCache = new Map<number, AnalyticsDashboardDto>();
+
+function readCachedDashboardSnapshot(daysWindow: number): AnalyticsDashboardDto | null {
+  const mem = dashboardMemoryCache.get(daysWindow);
+  if (mem) return mem;
+  try {
+    if (typeof sessionStorage === 'undefined') return null;
+    const raw = sessionStorage.getItem(`dpfi_dashboard_cache_v1_${daysWindow}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {savedAt?: number; data?: AnalyticsDashboardDto};
+    if (!parsed?.data || typeof parsed.savedAt !== 'number') return null;
+    if (Date.now() - parsed.savedAt > 15 * 60_000) return null;
+    dashboardMemoryCache.set(daysWindow, parsed.data);
+    return parsed.data;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedDashboardSnapshot(daysWindow: number, payload: AnalyticsDashboardDto): void {
+  dashboardMemoryCache.set(daysWindow, payload);
+  try {
+    if (typeof sessionStorage === 'undefined') return;
+    sessionStorage.setItem(
+      `dpfi_dashboard_cache_v1_${daysWindow}`,
+      JSON.stringify({savedAt: Date.now(), data: payload}),
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export function Dashboard({
   onNotify,
   onGoToImport,
   onGoToDatabase,
   onGoToQueue,
+  onGoToAdmin,
 }: DashboardProps) {
-  const [data, setData] = useState<AnalyticsDashboardDto | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [days, setDays] = useState<7 | 14 | 30 | 90>(30);
+  const [data, setData] = useState<AnalyticsDashboardDto | null>(() => readCachedDashboardSnapshot(30));
+  const [loading, setLoading] = useState(() => readCachedDashboardSnapshot(30) === null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [rateView, setRateView] = useState<RateViewMode>('imported');
   const [forecastView, setForecastView] = useState<ForecastViewMode>('combined');
   const [forecastScale, setForecastScale] = useState<ForecastScaleMode>('daily');
@@ -214,15 +351,89 @@ export function Dashboard({
   const [feedHealthError, setFeedHealthError] = useState<string | null>(null);
   const notifiedFeedAlertsRef = useRef<Set<string>>(new Set());
 
+  const [jobsList, setJobsList] = useState<JobState[]>([]);
+  const [jobsServerTime, setJobsServerTime] = useState<string | null>(null);
+  const [jobsPerfLoading, setJobsPerfLoading] = useState(true);
+  const [jobsPerfError, setJobsPerfError] = useState<string | null>(null);
+  const [autoRefreshSec, setAutoRefreshSec] = useState<DashboardAutoRefreshSec>(() =>
+    readStoredDashboardAutoRefresh(),
+  );
+  const lastActiveRefreshSecRef = useRef<Exclude<DashboardAutoRefreshSec, 0>>(
+    readStoredDashboardAutoRefresh() === 0
+      ? 60
+      : (readStoredDashboardAutoRefresh() as Exclude<DashboardAutoRefreshSec, 0>),
+  );
+  const [lastRealtimePollAt, setLastRealtimePollAt] = useState<string | null>(null);
+  const [apiTelemetryData, setApiTelemetryData] = useState<ApiStatusTelemetryDto | null>(null);
+  const [apiTelemetryLoading, setApiTelemetryLoading] = useState(true);
+  const [apiLogStatusFilter, setApiLogStatusFilter] = useState<string>('all');
+  const [apiLogServiceFilter, setApiLogServiceFilter] = useState<string>('all');
+
+  const dashboardInFlightRef = useRef(false);
+  const jobsInFlightRef = useRef(false);
+  const feedHealthInFlightRef = useRef(false);
+  const apiTelemetryInFlightRef = useRef(false);
+  const dashboardAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      dashboardAbortRef.current?.abort();
+    };
+  }, []);
+
+  const handleSelectAutoRefresh = useCallback((nextSec: DashboardAutoRefreshSec) => {
+    setAutoRefreshSec(nextSec);
+    if (nextSec === 30 || nextSec === 60 || nextSec === 300) {
+      lastActiveRefreshSecRef.current = nextSec;
+    }
+    writeStoredDashboardAutoRefresh(nextSec);
+  }, []);
+
+  const handleToggleAutoRefresh = useCallback(() => {
+    setAutoRefreshSec((prev) => {
+      const next: DashboardAutoRefreshSec = prev > 0 ? 0 : lastActiveRefreshSecRef.current;
+      writeStoredDashboardAutoRefresh(next);
+      return next;
+    });
+  }, []);
+
+  const loadJobsPerformance = useCallback(async (opts: {silent?: boolean} = {}) => {
+    if (opts.silent && jobsInFlightRef.current) return;
+    jobsInFlightRef.current = true;
+    if (!opts.silent) setJobsPerfLoading(true);
+    setJobsPerfError(null);
+    try {
+      const res = await apiFetch<{jobs?: JobState[]; server_time?: string}>('/api/jobs?limit=100');
+      if (!mountedRef.current) return;
+      setJobsList(Array.isArray(res.jobs) ? res.jobs : []);
+      setJobsServerTime(res.server_time || null);
+      setLastRealtimePollAt(new Date().toISOString());
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (!opts.silent) {
+        setJobsPerfError((err as Error).message || 'Nie udało się pobrać historii zadań z /api/jobs.');
+      }
+    } finally {
+      jobsInFlightRef.current = false;
+      if (mountedRef.current && !opts.silent) setJobsPerfLoading(false);
+    }
+  }, []);
+
   const loadFeedHealth = useCallback(
     async (opts: {silentErrors?: boolean} = {}) => {
+      if (feedHealthInFlightRef.current) return;
+      feedHealthInFlightRef.current = true;
       setFeedHealthLoading(true);
       setFeedHealthError(null);
       try {
         const res = await apiFetch<FeedHealthResponseDto>('/api/feeds/health?probe=1');
+        if (!mountedRef.current) return;
         setFeedHealth(res);
         const {alerts, nextNotifiedSignatures} = detectFeedConnectionAlerts(
-          res.items,
+          Array.isArray(res.items) ? res.items : [],
           notifiedFeedAlertsRef.current,
         );
         notifiedFeedAlertsRef.current = nextNotifiedSignatures;
@@ -230,46 +441,136 @@ export function Dashboard({
           onNotify(alert.message, 'err');
         }
       } catch (err) {
+        if (!mountedRef.current) return;
         const msg = (err as Error).message || 'Nie udało się sprawdzić stanu połączenia z feedami.';
         setFeedHealthError(msg);
         if (!opts.silentErrors) {
           onNotify(msg, 'err');
         }
       } finally {
-        setFeedHealthLoading(false);
+        feedHealthInFlightRef.current = false;
+        if (mountedRef.current) setFeedHealthLoading(false);
       }
     },
     [onNotify],
   );
 
   const loadDashboard = useCallback(
-    async (daysWindow: number) => {
-      setLoading(true);
+    async (daysWindow: number, opts: {silent?: boolean; forceRefresh?: boolean} = {}) => {
+      if (opts.silent && dashboardInFlightRef.current) return;
+      if (!opts.silent) {
+        dashboardAbortRef.current?.abort();
+      }
+      const controller = new AbortController();
+      dashboardAbortRef.current = controller;
+      dashboardInFlightRef.current = true;
+
+      if (!opts.silent) setLoading(true);
       setErrorMsg(null);
       try {
-        const res = await apiFetch<AnalyticsDashboardDto>(`/api/analytics/dashboard?days=${daysWindow}`);
+        const qs = new URLSearchParams({days: String(daysWindow)});
+        if (opts.forceRefresh) qs.set('refresh', '1');
+        const res = await apiFetch<AnalyticsDashboardDto>(`/api/analytics/dashboard?${qs.toString()}`, {
+          signal: controller.signal,
+          timeoutMs: 20_000,
+        });
+        if (!mountedRef.current || controller.signal.aborted) return;
         setData(res);
+        writeCachedDashboardSnapshot(daysWindow, res);
+        setLastRealtimePollAt(new Date().toISOString());
       } catch (err) {
-        const message = (err as Error).message || 'Nie udało się pobrać danych dashboardu.';
-        setErrorMsg(message);
-        onNotify(message, 'err');
+        if (!mountedRef.current || (err as Error).name === 'AbortError' || controller.signal.aborted) return;
+        if (!opts.silent) {
+          const message = (err as Error).message || 'Nie udało się pobrać danych dashboardu.';
+          setErrorMsg(message);
+          onNotify(message, 'err');
+        }
       } finally {
-        setLoading(false);
+        if (dashboardAbortRef.current === controller) {
+          dashboardInFlightRef.current = false;
+          if (mountedRef.current && !opts.silent) setLoading(false);
+        }
       }
     },
     [onNotify],
   );
 
+  const loadApiTelemetry = useCallback(
+    async (opts: {silent?: boolean; statusFilter?: string; serviceFilter?: string} = {}) => {
+      if (opts.silent && apiTelemetryInFlightRef.current) return;
+      apiTelemetryInFlightRef.current = true;
+      if (!opts.silent) setApiTelemetryLoading(true);
+      try {
+        const sf = opts.statusFilter ?? apiLogStatusFilter;
+        const svcf = opts.serviceFilter ?? apiLogServiceFilter;
+        const params = new URLSearchParams({
+          status_filter: sf,
+          service: svcf,
+          limit: '50',
+        });
+        const res = await apiFetch<ApiStatusTelemetryDto>(`/api/telemetry/api-status?${params.toString()}`, {
+          timeoutMs: 12_000,
+        });
+        if (!mountedRef.current) return;
+        setApiTelemetryData(res);
+      } catch {
+        // non-fatal on dashboard
+      } finally {
+        apiTelemetryInFlightRef.current = false;
+        if (mountedRef.current && !opts.silent) setApiTelemetryLoading(false);
+      }
+    },
+    [apiLogStatusFilter, apiLogServiceFilter],
+  );
+
   useEffect(() => {
-    void loadDashboard(days);
+    const cached = readCachedDashboardSnapshot(days);
+    if (cached) {
+      setData(cached);
+    }
+    void loadDashboard(days, {silent: Boolean(cached)});
   }, [days, loadDashboard]);
 
   useEffect(() => {
-    void loadFeedHealth();
+    if (!data?.is_estimating) return;
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void loadDashboard(days, {silent: true});
+    }, 6_000);
+    return () => window.clearInterval(timer);
+  }, [data?.is_estimating, days, loadDashboard]);
+
+  useEffect(() => {
+    void loadJobsPerformance();
+  }, [loadJobsPerformance]);
+
+  useEffect(() => {
+    void loadApiTelemetry();
+  }, [loadApiTelemetry]);
+
+  useEffect(() => {
+    if (autoRefreshSec <= 0) return;
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void loadDashboard(days, {silent: true});
+      void loadJobsPerformance({silent: true});
+      void loadApiTelemetry({silent: true});
+    }, autoRefreshSec * 1000);
+    return () => window.clearInterval(timer);
+  }, [autoRefreshSec, days, loadJobsPerformance, loadDashboard, loadApiTelemetry]);
+
+  useEffect(() => {
+    const initialProbeTimer = window.setTimeout(() => {
+      void loadFeedHealth({silentErrors: true});
+    }, 350);
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void loadFeedHealth({silentErrors: true});
     }, 60_000);
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearTimeout(initialProbeTimer);
+      window.clearInterval(timer);
+    };
   }, [loadFeedHealth]);
 
   const overview = data?.overview ?? {
@@ -294,13 +595,55 @@ export function Dashboard({
   };
 
   const dailySummary = useMemo(
-    () => calculateDailyImportSummary(data?.daily_import_rate || []),
+    () => calculateDailyImportSummary(Array.isArray(data?.daily_import_rate) ? data.daily_import_rate : []),
     [data?.daily_import_rate],
   );
 
   const dailyRateChartData = useMemo(
-    () => buildDailyRateChartSeries(data?.daily_import_rate || []),
+    () => buildDailyRateChartSeries(Array.isArray(data?.daily_import_rate) ? data.daily_import_rate : []),
     [data?.daily_import_rate],
+  );
+
+  const feedHealthColumns = useMemo<SmartColumnDef<NonNullable<FeedHealthResponseDto['items']>[number]>[]>(
+    () => [
+      {key: 'name', label: 'Feed / Harmonogram', defaultWidth: 260},
+      {key: 'connection_status', label: 'Stan połączenia', defaultWidth: 150},
+      {key: 'http_status', label: 'HTTP', defaultWidth: 120},
+      {key: 'last_updated_at', label: 'Ostatnia aktualizacja', defaultWidth: 185},
+      {
+        key: 'details',
+        label: 'Szczegóły',
+        defaultWidth: 210,
+        sortValue: (item) => item.error_message || item.feed_type || '',
+      },
+    ],
+    [],
+  );
+
+  const feedHealthTable = useSmartTable({
+    tableId: 'dashboard_feed_health',
+    columns: feedHealthColumns,
+    rows: feedHealth?.items ?? [],
+  });
+
+  const jobsPerf7d = useMemo(
+    () => buildJobsPerformanceLast7Days(jobsList, jobsServerTime || new Date()),
+    [jobsList, jobsServerTime],
+  );
+
+  const realtime24h = useMemo(
+    () => buildRealtime24hSummary(data?.realtime_24h, jobsList, jobsServerTime || new Date()),
+    [data?.realtime_24h, jobsList, jobsServerTime],
+  );
+
+  const mappingEffectiveness30d = useMemo(
+    () =>
+      buildMappingEffectivenessLast30Days(
+        data?.mapping_effectiveness_30d,
+        data?.daily_import_30d || data?.daily_import_rate,
+        jobsServerTime || new Date(),
+      ),
+    [data?.mapping_effectiveness_30d, data?.daily_import_30d, data?.daily_import_rate, jobsServerTime],
   );
 
   const {slices: videoStatusSlices, hdPercent} = useMemo(
@@ -314,7 +657,7 @@ export function Dashboard({
   );
 
   const sourceVolumeData = useMemo(
-    () => buildSourceVolumeSeries(data?.by_source || [], 8),
+    () => buildSourceVolumeSeries(Array.isArray(data?.by_source) ? data.by_source : [], 8),
     [data?.by_source],
   );
 
@@ -380,23 +723,6 @@ export function Dashboard({
   const hasAnyCatalogData =
     overview.total_videos > 0 || overview.total_jobs > 0 || feedsSummary.total_schedules > 0;
 
-  if (loading && !data) {
-    return (
-      <div className="space-y-6" aria-busy="true" aria-label="Ładowanie dashboardu">
-        <div className="h-20 animate-pulse rounded-xl border border-slate-200 bg-white" />
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-          {[0, 1, 2, 3].map((idx) => (
-            <div key={idx} className="h-28 animate-pulse rounded-xl border border-slate-200 bg-white" />
-          ))}
-        </div>
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          <div className="h-80 animate-pulse rounded-xl border border-slate-200 bg-white lg:col-span-8" />
-          <div className="h-80 animate-pulse rounded-xl border border-slate-200 bg-white lg:col-span-4" />
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-6">
       {/* Header & Controls */}
@@ -433,6 +759,53 @@ export function Dashboard({
             ))}
           </div>
 
+          {/* Auto-odświeżanie z wyborem interwału (30s, 1m, 5m, Wył.) */}
+          <div
+            role="group"
+            aria-label="Auto-odświeżanie dashboardu"
+            className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-white p-1 text-xs"
+          >
+            <button
+              type="button"
+              aria-pressed={autoRefreshSec > 0}
+              onClick={handleToggleAutoRefresh}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                autoRefreshSec > 0
+                  ? 'bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  autoRefreshSec > 0 ? 'bg-emerald-500 animate-pulse' : 'bg-slate-300'
+                }`}
+              />
+              Auto-odświeżanie
+              {autoRefreshSec > 0 && (
+                <span className="font-mono text-[11px] font-semibold">
+                  ({formatAutoRefreshIntervalLabel(autoRefreshSec)})
+                </span>
+              )}
+            </button>
+            <div className="flex items-center gap-0.5 border-l border-slate-200 pl-1 text-[11px]">
+              {DASHBOARD_AUTO_REFRESH_OPTIONS.map((opt) => (
+                <button
+                  key={opt.seconds}
+                  type="button"
+                  onClick={() => handleSelectAutoRefresh(opt.seconds)}
+                  aria-label={`Interwał auto-odświeżania: ${opt.label}`}
+                  className={`rounded-md px-2 py-1 font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    autoRefreshSec === opt.seconds
+                      ? 'bg-slate-900 text-white'
+                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <button
             type="button"
             disabled={loading && !data}
@@ -445,14 +818,16 @@ export function Dashboard({
 
           <button
             type="button"
-            disabled={loading || feedHealthLoading}
+            disabled={loading}
             onClick={() => {
-              void loadDashboard(days);
+              void loadDashboard(days, {forceRefresh: true});
               void loadFeedHealth();
+              void loadJobsPerformance();
+              void loadApiTelemetry();
             }}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading || feedHealthLoading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`h-3.5 w-3.5 ${loading || jobsPerfLoading || apiTelemetryLoading ? 'animate-spin' : ''}`} />
             Odśwież
           </button>
 
@@ -466,6 +841,34 @@ export function Dashboard({
           </button>
         </div>
       </section>
+
+      {loading && !data && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-blue-50 px-5 py-3 text-xs text-blue-900"
+        >
+          <div className="flex items-center gap-2.5">
+            <RefreshCw className="h-4 w-4 shrink-0 animate-spin text-blue-600" />
+            <span>Ładowanie statystyk katalogu i podsumowania z bazy PostgreSQL…</span>
+          </div>
+        </div>
+      )}
+
+      {data?.is_estimating && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-5 py-2.5 text-xs text-amber-900"
+        >
+          <div className="flex items-center gap-2">
+            <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-600" />
+            <span>
+              Trwa dokładne przeliczanie pełnego katalogu w tle — obecnie wyświetlane są szybkie statystyki wstępne. Widok zaktualizuje się automatycznie.
+            </span>
+          </div>
+        </div>
+      )}
 
       {errorMsg && (
         <div
@@ -486,77 +889,360 @@ export function Dashboard({
         </div>
       )}
 
-      {/* KPI Strip */}
-      <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <button
-          type="button"
-          onClick={onGoToDatabase}
-          className="rounded-xl border border-slate-200 bg-white p-5 text-left transition-colors hover:border-blue-400 cursor-pointer"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-600">Całkowita liczba wideo w bazie</span>
-            <Video className="h-4 w-4 text-blue-600" />
-          </div>
-          <p className="mt-2 font-mono text-2xl font-bold tracking-tight text-slate-900 tabular-nums">
-            {overview.total_videos.toLocaleString('pl-PL')}
-          </p>
-          <p className="mt-1.5 text-[11px] text-slate-500 tabular-nums">
-            <span className="font-medium text-emerald-700">
-              {overview.active_videos.toLocaleString('pl-PL')} aktywnych
-            </span>{' '}
-            <span aria-hidden="true">·</span> {hdPercent}% HD <span aria-hidden="true">·</span>{' '}
-            {overview.removed_videos.toLocaleString('pl-PL')} usuniętych
-          </p>
-        </button>
+      {/* Database Connection Health Check */}
+      <section aria-label="Weryfikacja stanu bazy danych">
+        <DatabaseHealthCheck onNotify={onNotify} onGoToAdmin={onGoToAdmin} />
+      </section>
 
-        <button
-          type="button"
-          onClick={onGoToQueue}
-          className="rounded-xl border border-slate-200 bg-white p-5 text-left transition-colors hover:border-blue-400 cursor-pointer"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-600">Liczba aktywnych feedów</span>
-            <Rss className="h-4 w-4 text-emerald-600" />
-          </div>
-          <p className="mt-2 font-mono text-2xl font-bold tracking-tight text-slate-900 tabular-nums">
-            {feedsSummary.active_feeds_count.toLocaleString('pl-PL')}
-          </p>
-          <p className="mt-1.5 text-[11px] text-slate-500 tabular-nums">
-            {feedsSummary.enabled_schedules} harmonogramów <span aria-hidden="true">·</span>{' '}
-            {feedsSummary.running_feed_jobs + feedsSummary.queued_feed_jobs} w kolejce{' '}
-            <span aria-hidden="true">·</span> {feedsSummary.active_sources} źródeł
-          </p>
-        </button>
+      {/* Top KPI Summary Cards */}
+      <SystemKpiCards
+        overview={overview}
+        feedsSummary={feedsSummary}
+        dailySummary={dailySummary}
+        realtime24h={realtime24h}
+        hdPercent={hdPercent}
+        days={days}
+        lastClientRefreshAt={lastRealtimePollAt}
+        onGoToDatabase={onGoToDatabase}
+        onGoToQueue={onGoToQueue}
+      />
 
-        <div className="rounded-xl border border-slate-200 bg-white p-5">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-600">Dzienne tempo importu</span>
-            <TrendingUp className="h-4 w-4 text-blue-600" />
+      {/* Stan API + Wykres dziennego zużycia tokenów Gemini (30 dni) + Logi zdarzeń API */}
+      <ErrorBoundary title="Błąd wyświetlania panelu stanu API i logów zdarzeń">
+        <ApiStatusAndTokensPanel
+          telemetry={apiTelemetryData}
+          loading={apiTelemetryLoading}
+          onRefresh={() => void loadApiTelemetry()}
+        />
+        <ApiEventLogsPanel
+          telemetry={apiTelemetryData}
+          statusFilter={apiLogStatusFilter}
+          serviceFilter={apiLogServiceFilter}
+          loading={apiTelemetryLoading}
+          onStatusFilterChange={(next) => {
+            setApiLogStatusFilter(next);
+            void loadApiTelemetry({statusFilter: next, serviceFilter: apiLogServiceFilter});
+          }}
+          onServiceFilterChange={(next) => {
+            setApiLogServiceFilter(next);
+            void loadApiTelemetry({statusFilter: apiLogStatusFilter, serviceFilter: next});
+          }}
+          onRefresh={() => void loadApiTelemetry()}
+        />
+      </ErrorBoundary>
+
+      {/* Weekly Imports Recharts BarChart + Daily Trends Dual-Axis Chart + Queue Workload Indicator */}
+      <ErrorBoundary title="Błąd wyświetlania wykresu tygodniowego i statystyk na żywo">
+        <DailyImportAndRatingTrendsChart
+          dailyPoints7d={Array.isArray(data?.daily_import_rate) ? data.daily_import_rate : []}
+          dailyPoints30d={Array.isArray(data?.daily_import_30d) ? data.daily_import_30d : []}
+          dailyPoints90d={Array.isArray(data?.daily_import_90d) ? data.daily_import_90d : []}
+          queueWorkload={data?.queue_workload}
+          onGoToImport={onGoToQueue || onGoToImport}
+          onGoToDatabase={(dateFilter) => {
+            if (dateFilter) onNotify(`Przejście do bazy z filtrem daty: ${dateFilter}`, 'info');
+            onGoToDatabase();
+          }}
+        />
+
+        <WeeklyImportsBarChart
+          dailyPoints90d={
+            Array.isArray(data?.daily_import_90d)
+              ? data.daily_import_90d
+              : Array.isArray(data?.daily_import_30d)
+                ? data.daily_import_30d
+                : Array.isArray(data?.daily_import_rate)
+                  ? data.daily_import_rate
+                  : []
+          }
+          onGoToImport={onGoToImport}
+        />
+
+        <ImportsBySourceTimelineChart
+          dailyBySource={data?.daily_by_source}
+          days={days}
+          onGoToImport={onGoToImport}
+          onGoToDatabase={onGoToDatabase}
+        />
+
+        <SourceVolumeAndRatingChart
+          bySource={data?.by_source}
+          onGoToDatabase={(src) => {
+            if (src) onNotify(`Filtrowanie bazy wg źródła: ${src}`, 'info');
+            onGoToDatabase(src);
+          }}
+          onGoToImport={onGoToImport}
+        />
+
+        <SourceAvgDurationChart
+          bySource={data?.by_source}
+          onGoToDatabase={(src) => {
+            if (src) onNotify(`Filtrowanie bazy wg źródła: ${src}`, 'info');
+            onGoToDatabase(src);
+          }}
+          onGoToImport={onGoToImport}
+        />
+
+        <TagCloudCard
+          topKeywords={data?.top_keywords}
+          loading={loading}
+          onGoToDatabase={onGoToDatabase}
+          onSelectTag={(tag) => {
+            onNotify(`Aktywowano filtr tagu: ${tag}`, 'info');
+            onGoToDatabase(tag);
+          }}
+          onNotify={onNotify}
+        />
+
+        <RealtimeImportWidgets
+          realtime24h={realtime24h}
+          jobsList={jobsList}
+          pollIntervalSec={autoRefreshSec}
+          onChangePollInterval={handleSelectAutoRefresh}
+          refreshing={loading || jobsPerfLoading}
+          lastPollAt={lastRealtimePollAt}
+          onManualRefresh={() => {
+            void loadDashboard(days);
+            void loadJobsPerformance();
+          }}
+          onGoToQueue={onGoToQueue}
+          onGoToImport={onGoToImport}
+        />
+      </ErrorBoundary>
+
+      {/* Performance Summary (Last 7 Days from /api/jobs) */}
+      <section aria-label="Podsumowanie wydajności" className="rounded-xl border border-slate-200 bg-white p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3.5">
+          <div>
+            <div className="flex items-center gap-2">
+              <Activity className="h-4 w-4 text-blue-600 shrink-0" />
+              <h2 className="text-sm font-semibold text-slate-900">Podsumowanie wydajności</h2>
+            </div>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Liczba zaimportowanych wideo w ostatnich 7 dniach na podstawie historii zadań (<span className="font-mono">/api/jobs</span>)
+            </p>
           </div>
-          <p className="mt-2 font-mono text-2xl font-bold tracking-tight text-slate-900 tabular-nums">
-            {dailySummary.avgDailyImported.toLocaleString('pl-PL')}{' '}
-            <span className="text-xs font-medium text-slate-500">rek./dzień</span>
-          </p>
-          <p className="mt-1.5 text-[11px] text-slate-500 tabular-nums">
-            Dzisiaj: <strong className="text-slate-700">{dailySummary.todayImported.toLocaleString('pl-PL')}</strong>{' '}
-            <span aria-hidden="true">·</span> Szczyt:{' '}
-            <strong className="text-slate-700">{dailySummary.peakDailyImported.toLocaleString('pl-PL')}</strong>
-            {dailySummary.peakDate ? ` (${formatShortCalendarDate(dailySummary.peakDate)})` : ''}
-          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={jobsPerfLoading}
+              onClick={() => void loadJobsPerformance()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${jobsPerfLoading ? 'animate-spin' : ''}`} />
+              Odśwież zadania
+            </button>
+            <button
+              type="button"
+              onClick={onGoToQueue}
+              className="text-xs font-medium text-blue-600 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Kolejka zadań
+            </button>
+          </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-5">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-600">Skuteczność i łączny import</span>
-            <Activity className="h-4 w-4 text-amber-600" />
+        <dl className="grid grid-cols-2 divide-y divide-slate-100 border-b border-slate-100 py-3 text-xs sm:grid-cols-4 sm:divide-x sm:divide-y-0 tabular-nums">
+          <div className="pb-2 sm:pr-4 sm:pb-0">
+            <dt className="text-slate-500">Zaimportowane wideo (7d)</dt>
+            <dd className="mt-1 font-mono text-base font-bold text-slate-900">
+              {jobsPerf7d.totalImported.toLocaleString('pl-PL')}
+            </dd>
           </div>
-          <p className="mt-2 font-mono text-2xl font-bold tracking-tight text-slate-900 tabular-nums">
-            {overview.job_success_rate_pct}%
-          </p>
-          <p className="mt-1.5 text-[11px] text-slate-500 tabular-nums">
-            {overview.total_jobs.toLocaleString('pl-PL')} zadań <span aria-hidden="true">·</span>{' '}
-            {dailySummary.totalImported.toLocaleString('pl-PL')} rek. w {days} dni
-          </p>
+          <div className="pb-2 pl-3 sm:px-4 sm:pb-0">
+            <dt className="text-slate-500">Średnio dziennie (7d)</dt>
+            <dd className="mt-1 font-mono text-base font-bold text-blue-700">
+              {jobsPerf7d.avgDailyImported.toLocaleString('pl-PL')}
+            </dd>
+          </div>
+          <div className="pt-2 sm:px-4 sm:pt-0">
+            <dt className="text-slate-500">Szczytowy dzień</dt>
+            <dd className="mt-1 font-mono text-base font-bold text-emerald-700">
+              {jobsPerf7d.peakDayCount.toLocaleString('pl-PL')}
+              {jobsPerf7d.peakDate ? (
+                <span className="ml-1.5 text-[11px] font-normal text-slate-500">
+                  ({formatShortCalendarDate(jobsPerf7d.peakDate)})
+                </span>
+              ) : null}
+            </dd>
+          </div>
+          <div className="pt-2 pl-3 sm:pl-4 sm:pt-0">
+            <dt className="text-slate-500">Zadania w ostatnich 7d</dt>
+            <dd className="mt-1 font-mono text-base font-bold text-slate-900">
+              {jobsPerf7d.totalJobs.toLocaleString('pl-PL')}
+              <span className="ml-1.5 text-[11px] font-normal text-slate-500">
+                ({jobsPerf7d.completedJobs} ok{jobsPerf7d.failedJobs > 0 ? `, ${jobsPerf7d.failedJobs} błędów` : ''})
+              </span>
+            </dd>
+          </div>
+        </dl>
+
+        {jobsPerfError && (
+          <div
+            role="alert"
+            className="mt-3 flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900"
+          >
+            <AlertCircle className="h-4 w-4 shrink-0 text-rose-600" />
+            <span>{jobsPerfError}</span>
+          </div>
+        )}
+
+        <div className="mt-4 h-64 w-full">
+          {jobsPerfLoading && jobsList.length === 0 ? (
+            <div className="h-full animate-pulse rounded-lg bg-slate-100" />
+          ) : (
+            <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={180}>
+              <ComposedChart
+                data={jobsPerf7d.series}
+                margin={{top: 8, right: 16, left: -12, bottom: 4}}
+              >
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+                <XAxis
+                  dataKey="shortDate"
+                  stroke="#64748b"
+                  fontSize={11}
+                  tickLine={false}
+                />
+                <YAxis
+                  stroke="#64748b"
+                  fontSize={11}
+                  tickLine={false}
+                  allowDecimals={false}
+                />
+                <Tooltip content={<JobsPerformanceTooltip />} />
+                <Legend wrapperStyle={{fontSize: '12px', paddingTop: '8px'}} />
+                <Bar
+                  dataKey="inserted"
+                  name="Dodane wideo"
+                  stackId="perf"
+                  fill="#2563eb"
+                  radius={[0, 0, 0, 0]}
+                  maxBarSize={42}
+                  isAnimationActive={false}
+                />
+                <Bar
+                  dataKey="updated"
+                  name="Zaktualizowane"
+                  stackId="perf"
+                  fill="#10b981"
+                  radius={[4, 4, 0, 0]}
+                  maxBarSize={42}
+                  isAnimationActive={false}
+                />
+                <Line
+                  type="monotone"
+                  dataKey="importedTotal"
+                  name="Łącznie zaimportowano"
+                  stroke="#0f172a"
+                  strokeWidth={2}
+                  dot={{r: 3, fill: '#0f172a'}}
+                  activeDot={{r: 5}}
+                  isAnimationActive={false}
+                />
+              </ComposedChart>
+            </ResponsiveContainer>
+          )}
+        </div>
+      </section>
+
+      {/* Mapping Effectiveness (Last 30 Days BarChart) */}
+      <section aria-label="Skuteczność Mapowania" className="rounded-xl border border-slate-200 bg-white p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3.5">
+          <div>
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-emerald-600 shrink-0" />
+              <h2 className="text-sm font-semibold text-slate-900">Skuteczność Mapowania</h2>
+            </div>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Stosunek poprawnie zmapowanych rekordów do błędów mapowania i odrzuceń w ostatnich 30 dniach
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onGoToImport}
+            className="text-xs font-medium text-blue-600 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Walidator w Import Studio
+          </button>
+        </div>
+
+        <dl className="grid grid-cols-2 divide-y divide-slate-100 border-b border-slate-100 py-3 text-xs sm:grid-cols-4 sm:divide-x sm:divide-y-0 tabular-nums">
+          <div className="pb-2 sm:pr-4 sm:pb-0">
+            <dt className="text-slate-500">Poprawnie zmapowane (30d)</dt>
+            <dd className="mt-1 font-mono text-base font-bold text-emerald-700">
+              {mappingEffectiveness30d.totalValid.toLocaleString('pl-PL')}
+            </dd>
+          </div>
+          <div className="pb-2 pl-3 sm:px-4 sm:pb-0">
+            <dt className="text-slate-500">Błędy mapowania (30d)</dt>
+            <dd
+              className={`mt-1 font-mono text-base font-bold ${
+                mappingEffectiveness30d.totalErrors > 0 ? 'text-rose-700' : 'text-slate-900'
+              }`}
+            >
+              {mappingEffectiveness30d.totalErrors.toLocaleString('pl-PL')}
+            </dd>
+          </div>
+          <div className="pt-2 sm:px-4 sm:pt-0">
+            <dt className="text-slate-500">Wskaźnik skuteczności</dt>
+            <dd className="mt-1 font-mono text-base font-bold text-slate-900">
+              {mappingEffectiveness30d.hasData ? `${mappingEffectiveness30d.overallEffectivenessPct}%` : '—'}
+            </dd>
+          </div>
+          <div className="pt-2 pl-3 sm:pl-4 sm:pt-0">
+            <dt className="text-slate-500">Dni z aktywnością</dt>
+            <dd className="mt-1 font-mono text-base font-bold text-slate-900">
+              {mappingEffectiveness30d.activeDaysCount}/30
+            </dd>
+          </div>
+        </dl>
+
+        <div className="mt-4 h-64 w-full">
+          {!mappingEffectiveness30d.hasData ? (
+            <div className="flex h-full items-center justify-center text-xs text-slate-400">
+              Brak przetworzonych rekordów w ostatnich 30 dniach do oceny skuteczności mapowania.
+            </div>
+          ) : (
+            <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={180}>
+              <BarChart
+                data={mappingEffectiveness30d.series}
+                margin={{top: 8, right: 16, left: -12, bottom: 4}}
+              >
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+                <XAxis
+                  dataKey="shortDate"
+                  stroke="#64748b"
+                  fontSize={11}
+                  tickLine={false}
+                  minTickGap={16}
+                />
+                <YAxis
+                  stroke="#64748b"
+                  fontSize={11}
+                  tickLine={false}
+                  allowDecimals={false}
+                />
+                <Tooltip content={<MappingEffectivenessTooltip />} />
+                <Legend wrapperStyle={{fontSize: '12px', paddingTop: '8px'}} />
+                <Bar
+                  dataKey="validCount"
+                  name="Poprawnie zmapowane"
+                  fill="#16a34a"
+                  radius={[4, 4, 0, 0]}
+                  maxBarSize={22}
+                  isAnimationActive={false}
+                />
+                <Bar
+                  dataKey="errorCount"
+                  name="Błędy mapowania"
+                  fill="#dc2626"
+                  radius={[4, 4, 0, 0]}
+                  maxBarSize={22}
+                  isAnimationActive={false}
+                />
+              </BarChart>
+            </ResponsiveContainer>
+          )}
         </div>
       </section>
 
@@ -577,7 +1263,7 @@ export function Dashboard({
             </div>
             <p className="mt-0.5 text-xs text-slate-500 tabular-nums">
               Automatyczna weryfikacja HTTP oraz progu aktualizacji 24h (powiadomienia toast przy awarii)
-              {feedHealth?.checked_at ? (
+              {feedHealth?.checked_at && Number.isFinite(Date.parse(feedHealth.checked_at)) ? (
                 <>
                   {' '}
                   <span aria-hidden="true">·</span> Ostatni test:{' '}
@@ -592,6 +1278,7 @@ export function Dashboard({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <SmartTableColumnsButton table={feedHealthTable} compact />
             <button
               type="button"
               disabled={feedHealthLoading}
@@ -675,81 +1362,91 @@ export function Dashboard({
             <table className="w-full border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-200 text-[11px] font-medium text-slate-500">
-                  <th className="py-2 pr-3">Feed / Harmonogram</th>
-                  <th className="px-3 py-2">Stan połączenia</th>
-                  <th className="px-3 py-2">HTTP</th>
-                  <th className="px-3 py-2">Ostatnia aktualizacja</th>
-                  <th className="py-2 pl-3">Szczegóły</th>
+                  <SmartTableTh table={feedHealthTable} colKey="name" className="px-2 py-2" />
+                  <SmartTableTh table={feedHealthTable} colKey="connection_status" className="px-3 py-2" />
+                  <SmartTableTh table={feedHealthTable} colKey="http_status" className="px-3 py-2" />
+                  <SmartTableTh table={feedHealthTable} colKey="last_updated_at" className="px-3 py-2" />
+                  <SmartTableTh table={feedHealthTable} colKey="details" className="px-3 py-2" />
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {feedHealth.items.map((item) => (
-                  <tr key={item.id} className="hover:bg-slate-50/70">
-                    <td className="py-2.5 pr-3">
-                      <div className="font-medium text-slate-900">{item.name}</div>
-                      {item.url && (
-                        <div className="mt-0.5 max-w-xs truncate font-mono text-[11px] text-slate-500" title={item.url}>
-                          {item.url}
-                        </div>
-                      )}
-                    </td>
-                    <td className="px-3 py-2.5 whitespace-nowrap">
-                      {item.connection_status === 'http_error' ? (
-                        <span className="inline-flex items-center gap-1.5 font-semibold text-rose-700">
-                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                          Błąd HTTP
-                        </span>
-                      ) : item.connection_status === 'stale' ? (
-                        <span className="inline-flex items-center gap-1.5 font-semibold text-amber-700">
-                          <Clock className="h-3.5 w-3.5 shrink-0" />
-                          Przestarzały (&gt;24h)
-                        </span>
-                      ) : item.connection_status === 'pending' ? (
-                        <span className="inline-flex items-center gap-1.5 font-medium text-slate-600">
-                          <Clock className="h-3.5 w-3.5 shrink-0" />
-                          Oczekuje na 1. sync
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-700">
-                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                          Aktywny
-                        </span>
-                      )}
-                    </td>
-                    <td className="px-3 py-2.5 font-mono tabular-nums whitespace-nowrap">
-                      {item.http_status !== null ? (
-                        <span className={item.http_error ? 'font-semibold text-rose-700' : 'text-slate-700'}>
-                          {item.http_status}
-                          {item.latency_ms !== null ? ` · ${item.latency_ms} ms` : ''}
-                        </span>
-                      ) : (
-                        <span className="text-slate-400">—</span>
-                      )}
-                    </td>
-                    <td className="px-3 py-2.5 font-mono text-[11px] tabular-nums whitespace-nowrap text-slate-600">
-                      {item.last_updated_at ? (
-                        <span>
-                          {new Date(item.last_updated_at).toLocaleString('pl-PL', {
-                            day: '2-digit',
-                            month: '2-digit',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
-                          {item.hours_since_update !== null ? ` (${item.hours_since_update}h temu)` : ''}
-                        </span>
-                      ) : (
-                        <span className="text-slate-400">Brak aktualizacji</span>
-                      )}
-                    </td>
-                    <td className="py-2.5 pl-3 text-[11px] text-slate-600">
-                      {item.error_message ? (
-                        <span className="text-rose-700">{item.error_message}</span>
-                      ) : item.stale_over_24h ? (
-                        <span className="text-amber-700">Przekroczono próg 24h bez aktualizacji</span>
-                      ) : (
-                        <span>{item.feed_type}</span>
-                      )}
-                    </td>
+                {feedHealthTable.sortedRows.map((item, idx) => (
+                  <tr key={`${item.id}-${idx}`} className="hover:bg-slate-50/70">
+                    {feedHealthTable.isColumnVisible('name') && (
+                      <td className="py-2.5 pr-3">
+                        <div className="font-medium text-slate-900">{item.name}</div>
+                        {item.url && (
+                          <div className="mt-0.5 max-w-xs truncate font-mono text-[11px] text-slate-500" title={item.url}>
+                            {item.url}
+                          </div>
+                        )}
+                      </td>
+                    )}
+                    {feedHealthTable.isColumnVisible('connection_status') && (
+                      <td className="px-3 py-2.5 whitespace-nowrap">
+                        {item.connection_status === 'http_error' ? (
+                          <span className="inline-flex items-center gap-1.5 font-semibold text-rose-700">
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                            Błąd HTTP
+                          </span>
+                        ) : item.connection_status === 'stale' ? (
+                          <span className="inline-flex items-center gap-1.5 font-semibold text-amber-700">
+                            <Clock className="h-3.5 w-3.5 shrink-0" />
+                            Przestarzały (&gt;24h)
+                          </span>
+                        ) : item.connection_status === 'pending' ? (
+                          <span className="inline-flex items-center gap-1.5 font-medium text-slate-600">
+                            <Clock className="h-3.5 w-3.5 shrink-0" />
+                            Oczekuje na 1. sync
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-700">
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                            Aktywny
+                          </span>
+                        )}
+                      </td>
+                    )}
+                    {feedHealthTable.isColumnVisible('http_status') && (
+                      <td className="px-3 py-2.5 font-mono tabular-nums whitespace-nowrap">
+                        {item.http_status !== null ? (
+                          <span className={item.http_error ? 'font-semibold text-rose-700' : 'text-slate-700'}>
+                            {item.http_status}
+                            {item.latency_ms !== null ? ` · ${item.latency_ms} ms` : ''}
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                    )}
+                    {feedHealthTable.isColumnVisible('last_updated_at') && (
+                      <td className="px-3 py-2.5 font-mono text-[11px] tabular-nums whitespace-nowrap text-slate-600">
+                        {item.last_updated_at ? (
+                          <span>
+                            {new Date(item.last_updated_at).toLocaleString('pl-PL', {
+                              day: '2-digit',
+                              month: '2-digit',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                            {item.hours_since_update !== null ? ` (${item.hours_since_update}h temu)` : ''}
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">Brak aktualizacji</span>
+                        )}
+                      </td>
+                    )}
+                    {feedHealthTable.isColumnVisible('details') && (
+                      <td className="py-2.5 pl-3 text-[11px] text-slate-600">
+                        {item.error_message ? (
+                          <span className="text-rose-700">{formatUiErrorMessage(item.error_message)}</span>
+                        ) : item.stale_over_24h ? (
+                          <span className="text-amber-700">Przekroczono próg 24h bez aktualizacji</span>
+                        ) : (
+                          <span>{item.feed_type}</span>
+                        )}
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>
@@ -838,7 +1535,7 @@ export function Dashboard({
                     Brak zarejestrowanych importów w wybranym okresie.
                   </div>
                 ) : (
-                  <ResponsiveContainer width="100%" height="100%">
+                  <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={180}>
                     <AreaChart
                       data={dailyRateChartData}
                       margin={{top: 8, right: 16, left: -12, bottom: 4}}
@@ -935,7 +1632,7 @@ export function Dashboard({
                 </h2>
                 <button
                   type="button"
-                  onClick={onGoToDatabase}
+                  onClick={() => onGoToDatabase()}
                   className="text-xs font-medium text-blue-600 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   Przeglądaj
@@ -949,7 +1646,7 @@ export function Dashboard({
                   </div>
                 ) : (
                   <>
-                    <ResponsiveContainer width="100%" height="100%">
+                    <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={180}>
                       <PieChart>
                         <Pie
                           data={videoStatusSlices}
@@ -1034,7 +1731,7 @@ export function Dashboard({
               </div>
 
               <div className="mt-4 h-64 w-full">
-                <ResponsiveContainer width="100%" height="100%">
+                <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={180}>
                   <BarChart
                     data={feedChannelsData}
                     margin={{top: 8, right: 12, left: -16, bottom: 4}}
@@ -1087,7 +1784,7 @@ export function Dashboard({
                     Brak zaimportowanych źródeł wideo.
                   </div>
                 ) : (
-                  <ResponsiveContainer width="100%" height="100%">
+                  <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={180}>
                     <BarChart
                       data={sourceVolumeData}
                       margin={{top: 8, right: 16, left: -12, bottom: 4}}
@@ -1286,7 +1983,7 @@ export function Dashboard({
                   Za mało danych historycznych do wygenerowania prognozy 7-dniowej.
                 </div>
               ) : forecastScale === 'cumulative' ? (
-                <ResponsiveContainer width="100%" height="100%">
+                <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={180}>
                   <ComposedChart
                     data={forecast7d.forecastOnly}
                     margin={{top: 14, right: 16, left: -12, bottom: 4}}
@@ -1356,7 +2053,7 @@ export function Dashboard({
                   </ComposedChart>
                 </ResponsiveContainer>
               ) : forecastView === 'combined' ? (
-                <ResponsiveContainer width="100%" height="100%">
+                <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={180}>
                   <ComposedChart
                     data={forecast7d.timeline}
                     margin={{top: 14, right: 16, left: -12, bottom: 4}}
@@ -1446,7 +2143,7 @@ export function Dashboard({
                   </ComposedChart>
                 </ResponsiveContainer>
               ) : (
-                <ResponsiveContainer width="100%" height="100%">
+                <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={180}>
                   <ComposedChart
                     data={forecast7d.forecastOnly}
                     margin={{top: 14, right: 16, left: -12, bottom: 4}}
@@ -1571,7 +2268,7 @@ export function Dashboard({
                   </div>
                   <button
                     type="button"
-                    onClick={onGoToDatabase}
+                    onClick={() => onGoToDatabase()}
                     className="text-xs font-medium text-blue-600 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     Baza
@@ -1586,7 +2283,7 @@ export function Dashboard({
                       Brak statystyk długości rekordów.
                     </div>
                   ) : breakdownChartMode === 'pie' ? (
-                    <ResponsiveContainer width="100%" height="100%">
+                    <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={180}>
                       <PieChart>
                         <Pie
                           data={durationChartSlices}
@@ -1618,7 +2315,7 @@ export function Dashboard({
                       </PieChart>
                     </ResponsiveContainer>
                   ) : (
-                    <ResponsiveContainer width="100%" height="100%">
+                    <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={180}>
                       <BarChart
                         data={durationStats}
                         margin={{top: 8, right: 8, left: -16, bottom: 4}}
@@ -1695,7 +2392,7 @@ export function Dashboard({
                       Brak statystyk jakości rekordów.
                     </div>
                   ) : breakdownChartMode === 'pie' ? (
-                    <ResponsiveContainer width="100%" height="100%">
+                    <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={180}>
                       <PieChart>
                         <Pie
                           data={qualityChartSlices}
@@ -1727,7 +2424,7 @@ export function Dashboard({
                       </PieChart>
                     </ResponsiveContainer>
                   ) : (
-                    <ResponsiveContainer width="100%" height="100%">
+                    <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={180}>
                       <BarChart
                         data={qualityStats}
                         margin={{top: 8, right: 8, left: -16, bottom: 4}}

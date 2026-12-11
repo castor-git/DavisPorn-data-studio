@@ -13,9 +13,11 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import {ChangeEvent, FormEvent, useCallback, useEffect, useRef, useState} from 'react';
+import {ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {apiFetch, getAuthToken, safeExternalUrl} from '../api';
 import {AiWorkspaceHistoryItem} from '../types';
+import {type SmartColumnDef, useSmartTable} from '../utils/useSmartTable';
+import {SmartTableColumnsButton, SmartTableTh} from './common/SmartTableControls';
 import {CreativeMediaStudio} from './CreativeMediaStudio';
 
 interface GeminiWorkspaceProps {
@@ -60,6 +62,20 @@ export function GeminiWorkspace({onNotify}: GeminiWorkspaceProps) {
     extractedData: Array<{field: string; value: string}>;
     answer: string;
   } | null>(null);
+
+  const extractedDataCols = useMemo<SmartColumnDef<{field: string; value: string}>[]>(
+    () => [
+      {key: 'field', label: 'Pole', defaultWidth: 190},
+      {key: 'value', label: 'Wartość', defaultWidth: 320},
+    ],
+    [],
+  );
+
+  const extractedDataTable = useSmartTable({
+    tableId: 'gemini_doc_extracted_data',
+    columns: extractedDataCols,
+    rows: docResult?.extractedData ?? [],
+  });
 
   // 2. Semantic match
   const [semQuery, setSemQuery] = useState('');
@@ -564,20 +580,27 @@ export function GeminiWorkspace({onNotify}: GeminiWorkspaceProps) {
                 )}
                 {docResult.extractedData?.length > 0 && (
                   <div className="border-t border-slate-100 pt-4">
-                    <p className="mb-2 font-semibold text-slate-700">Wyodrębnione dane</p>
+                    <div className="mb-2 flex items-center justify-between gap-2">
+                      <p className="font-semibold text-slate-700">Wyodrębnione dane</p>
+                      <SmartTableColumnsButton table={extractedDataTable} compact />
+                    </div>
                     <div className="overflow-x-auto rounded border border-slate-200">
                       <table className="w-full border-collapse text-left text-xs">
                         <thead>
                           <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                            <th className="px-3 py-2 font-medium">Pole</th>
-                            <th className="px-3 py-2 font-medium">Wartość</th>
+                            <SmartTableTh table={extractedDataTable} colKey="field" />
+                            <SmartTableTh table={extractedDataTable} colKey="value" />
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
-                          {docResult.extractedData.map((row, i) => (
-                            <tr key={i}>
-                              <td className="px-3 py-2 font-mono text-slate-700">{row.field}</td>
-                              <td className="px-3 py-2 text-slate-900">{row.value}</td>
+                          {extractedDataTable.sortedRows.map((row, i) => (
+                            <tr key={`${row.field}-${i}`}>
+                              {extractedDataTable.isColumnVisible('field') && (
+                                <td className="px-3 py-2 font-mono text-slate-700">{row.field}</td>
+                              )}
+                              {extractedDataTable.isColumnVisible('value') && (
+                                <td className="px-3 py-2 text-slate-900">{row.value}</td>
+                              )}
                             </tr>
                           ))}
                         </tbody>

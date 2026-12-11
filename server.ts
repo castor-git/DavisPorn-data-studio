@@ -18,11 +18,18 @@ import {
   KVS_EXTENDED_VIDEO_COLUMNS,
   PARTNER_KVS_SITES,
 } from './shared/kvsSites.ts';
+import {
+  DAVISPORN_CONTRACT,
+  DAVISPORN_TARGET_OPTIONS,
+  isValidDdlTarget,
+} from './shared/davispornMappingEngine.ts';
 import {PORNHUB_FEED_PRESETS, PORNHUB_WEBMASTERS_PAGE_URL} from './shared/pornhubFeeds.ts';
 import {isValidScheduleJobType} from './shared/schedules.ts';
+import {parseAndValidateTemplatesBackup} from './shared/templateBackup.ts';
 import {XVIDEOS_DB_PAGE_URL, XVIDEOS_FEED_PRESETS} from './shared/xvideosFeeds.ts';
 import {getBongacamsDict} from './server/bongacamsDictCache.ts';
 import {parseCsvSampleFromText} from './server/csvSmartParser.ts';
+import {splitXhamsterSpaceSeparatedChannels} from './server/xhamsterCategorySplitter.ts';
 import {checkUserFeedConnections} from './server/feedHealthMonitor.ts';
 import {
   discoverEpornerFeeds,
@@ -35,9 +42,13 @@ import {
   analyzeDocumentWithGemini,
   evaluateWithDecisionsApi,
   generateOrEditImage,
+  generateSemanticTagsForVideos,
   getDeepResearchStatus,
+  getHttpStatusForError,
   getVideoGenerationStatus,
   getVideoOutputBuffer,
+  interpretSemanticFilterQuery,
+  normalizeGeminiError,
   openLiveTranscriptionSession,
   searchGroundedAnswer,
   semanticMatchWithEmbeddings,
@@ -90,14 +101,19 @@ import {registerPlatformRoutes} from './server/platformRoutes.ts';
 import {resolveConfinedPath, validateExternalFeedUrl, validateIdentifier} from './server/security.ts';
 import {suggestSmartMappingWithGemini} from './server/smartMapper.ts';
 import {taskQueue} from './server/taskQueue.ts';
+import {warmUpDatabasePools} from './src/db/index.ts';
+import {extractPgErrorInfo, recordSystemPgError} from './src/db/pgDiagnostics.ts';
 import {
   addUserSchemaColumn,
   bulkDeleteUserVideos,
   bulkUpdateVideoStatus,
+  clearUserImportLogs,
   collectDistinctColumnTokens,
+  type ColumnFilterOperator,
   createSyncSchedule,
   deleteSavedList,
   deleteSyncSchedule,
+  deleteUserImportLog,
   deleteUserTemplate,
   deleteUserVideo,
   exportUserVideos,
@@ -112,16 +128,91 @@ import {
   type MappingRule,
   markInterruptedJobsOnBoot,
   queryVideos,
+  queryVideosForSemanticTagging,
+  repairDefaultTemplatesForUser,
   saveAiWorkspaceItem,
   saveUserTemplate,
+  searchGlobalVideos,
   toggleSyncSchedule,
+  updateSyncSchedule,
   updateUserColumnVisibility,
   updateVideoFieldsBatch,
   updateVideoStatus,
   upsertSavedList,
+  collectVideoFilterFacets,
+  type VideoColumnFilterRule,
+  type VideoQueryFilters,
 } from './src/db/studioRepo.ts';
+
+const VALID_COL_FILTER_OPS = new Set<ColumnFilterOperator>([
+  'contains',
+  'equals',
+  'empty',
+  'not_empty',
+  'gte',
+  'lte',
+]);
+
+function parseVideoQueryFilters(query: Record<string, unknown>): VideoQueryFilters {
+  let colFilters: VideoColumnFilterRule[] | undefined;
+  const rawColFilters = query.col_filters ? String(query.col_filters).trim() : '';
+  if (rawColFilters) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawColFilters);
+    } catch {
+      throw new Error('Nieprawidłowy format parametru col_filters.');
+    }
+    if (Array.isArray(parsed)) {
+      colFilters = parsed
+        .slice(0, 12)
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item) => {
+          const col = String(item.col || '').trim().toLowerCase();
+          const opRaw = String(item.op || 'contains').trim() as ColumnFilterOperator;
+          const op: ColumnFilterOperator = VALID_COL_FILTER_OPS.has(opRaw) ? opRaw : 'contains';
+          const value = item.value !== undefined && item.value !== null ? String(item.value).trim() : '';
+          return {col, op, value};
+        })
+        .filter((rule) => Boolean(rule.col));
+    }
+  }
+
+  const minRateVal = query.min_rate !== undefined && query.min_rate !== '' ? Number(query.min_rate) : null;
+  const minDurVal = query.min_duration !== undefined && query.min_duration !== '' ? Number(query.min_duration) : null;
+  const maxDurVal = query.max_duration !== undefined && query.max_duration !== '' ? Number(query.max_duration) : null;
+  const dateFieldRaw = String(query.date_field || '').trim().toLowerCase();
+  const dateField = dateFieldRaw === 'added' || dateFieldRaw === 'created_at' ? dateFieldRaw : 'any';
+
+  return {
+    q: String(query.q || '').trim(),
+    status: String(query.status || '').trim(),
+    hd: String(query.hd || '').trim(),
+    emptyCol: String(query.empty_col || '').trim(),
+    dateFrom: String(query.date_from || '').trim(),
+    dateTo: String(query.date_to || '').trim(),
+    dateField,
+    tags: String(query.tags || '').trim(),
+    tagsMode: String(query.tags_mode || '').trim().toLowerCase() === 'any' ? 'any' : 'all',
+    model: String(query.model || '').trim(),
+    category: String(query.category || '').trim(),
+    categoryMode: String(query.category_mode || '').trim().toLowerCase() === 'any' ? 'any' : 'all',
+    sourceSite: String(query.source_site || '').trim(),
+    minRate: Number.isFinite(minRateVal) && minRateVal !== null && minRateVal > 0 ? minRateVal : null,
+    qualityTier: String(query.quality_tier || '').trim() || null,
+    minDurationSec: Number.isFinite(minDurVal) && minDurVal !== null && minDurVal > 0 ? minDurVal : null,
+    maxDurationSec: Number.isFinite(maxDurVal) && maxDurVal !== null && maxDurVal > 0 ? maxDurVal : null,
+    durationPreset: String(query.duration_preset || '').trim() || null,
+    semanticTags: String(query.semantic_tags || '').trim(),
+    semanticTagsMode: String(query.semantic_tags_mode || '').trim().toLowerCase() === 'all' ? 'all' : 'any',
+    onlyWithSemanticTags:
+      String(query.only_semantic_tagged || '').trim().toLowerCase() === '1' ||
+      String(query.only_semantic_tagged || '').trim().toLowerCase() === 'true',
+    colFilters,
+  };
+}
 import {adminAuth} from './src/lib/firebase-admin.ts';
-import {type AuthRequest, requireAuth} from './src/middleware/auth.ts';
+import {type AuthRequest, inspectBearerJwtStructure, requireAuth} from './src/middleware/auth.ts';
 
 const ALLOWED_FEED_UPLOAD_EXT = new Set(['.txt', '.csv', '.xml', '.rss', '.json', '.ndjson', '.gz', '.gzip', '.zip']);
 
@@ -174,11 +265,44 @@ const interactionOwners = new Map<
 >();
 
 async function startServer() {
-  await markInterruptedJobsOnBoot();
   startBackgroundMaintenance();
 
   const app = express();
   app.use(express.json({limit: '10mb'}));
+
+  // Intercept 5xx and PostgreSQL error JSON responses on /api/* to feed System Logs
+  app.use('/api', (req, res, next) => {
+    const originalJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      if (
+        res.statusCode >= 500 &&
+        !res.locals.pgErrorLogged &&
+        body &&
+        typeof body === 'object' &&
+        !Array.isArray(body)
+      ) {
+        const rec = body as Record<string, unknown>;
+        const rawText = String(rec.pg_message || rec.detail || rec.message || '');
+        const pgInfo = extractPgErrorInfo(new Error(rawText));
+        if (pgInfo.is_pg_error || res.statusCode === 503 || res.statusCode >= 500) {
+          recordSystemPgError({
+            source: req.path.startsWith('/davisporn') ? 'primary_davisporn' : 'api',
+            endpoint: `/api${req.path}`,
+            httpStatus: res.statusCode,
+            error: new Error(rawText || `HTTP ${res.statusCode}`),
+          });
+          res.locals.pgErrorLogged = true;
+          if (!rec.pg_category) {
+            rec.pg_code = rec.pg_code ?? pgInfo.pg_code;
+            rec.pg_category = pgInfo.pg_category;
+            rec.remediation = rec.remediation ?? pgInfo.remediation;
+          }
+        }
+      }
+      return originalJson(body);
+    }) as typeof res.json;
+    next();
+  });
 
   // -----------------------------------------------------------------------
   // 1. Feedy masowe (CSV / RSS / KVS Partner / Removal lists) — Authenticated
@@ -248,6 +372,16 @@ async function startServer() {
       res.json(info);
     } catch (err) {
       res.status(400).json({detail: `Błąd sprawdzania nagłówków feedu: ${(err as Error).message}`});
+    }
+  });
+
+  app.post('/api/feeds/xhamster-split-test', requireAuth, (req: AuthRequest, res) => {
+    try {
+      const rawText = String(req.body?.raw_text || '');
+      const categories = splitXhamsterSpaceSeparatedChannels(rawText);
+      res.json({categories, count: categories.length});
+    } catch (err) {
+      res.status(400).json({detail: (err as Error).message});
     }
   });
 
@@ -335,7 +469,12 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      res.status(400).json({detail: (err as Error).message});
+      const mapped = getHttpStatusForError(err, 400);
+      res.status(mapped.status).json({
+        detail: mapped.detail,
+        ...(mapped.code ? {code: mapped.code} : {}),
+        ...(mapped.retry_after_seconds != null ? {retry_after_seconds: mapped.retry_after_seconds} : {}),
+      });
     }
   });
 
@@ -445,7 +584,12 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      res.status(400).json({detail: (err as Error).message});
+      const mapped = getHttpStatusForError(err, 400);
+      res.status(mapped.status).json({
+        detail: mapped.detail,
+        ...(mapped.code ? {code: mapped.code} : {}),
+        ...(mapped.retry_after_seconds != null ? {retry_after_seconds: mapped.retry_after_seconds} : {}),
+      });
     }
   });
 
@@ -587,7 +731,17 @@ async function startServer() {
 
   app.post('/api/queue/:jobId/retry', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const job = await retryLoggedJob(req.user!.uid, req.params.jobId);
+      const shouldResume = req.query.resume === 'true' || Boolean(req.body?.resume);
+      const job = await retryLoggedJob(req.user!.uid, req.params.jobId, {resume: shouldResume});
+      res.json(job);
+    } catch (err) {
+      res.status(400).json({detail: (err as Error).message});
+    }
+  });
+
+  app.post('/api/queue/:jobId/resume', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const job = await retryLoggedJob(req.user!.uid, req.params.jobId, {resume: true});
       res.json(job);
     } catch (err) {
       res.status(400).json({detail: (err as Error).message});
@@ -598,6 +752,61 @@ async function startServer() {
     try {
       const logs = await listUserImportLogs(req.user!.uid);
       res.json({logs});
+    } catch (err) {
+      res.status(500).json({detail: (err as Error).message});
+    }
+  });
+
+  app.delete('/api/import/logs', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const rawScope = String(req.query.scope || 'finished').trim().toLowerCase();
+      const scope: 'finished' | 'failed' | 'all' =
+        rawScope === 'failed' ? 'failed' : rawScope === 'all' ? 'all' : 'finished';
+      const deletedCount = await clearUserImportLogs(req.user!.uid, scope);
+      taskQueue.removeFinishedUserJobs(req.user!.uid, {scope});
+      res.json({ok: true, deleted_count: deletedCount});
+    } catch (err) {
+      res.status(400).json({detail: (err as Error).message});
+    }
+  });
+
+  app.delete('/api/import/logs/:jobId', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const jobId = String(req.params.jobId || '').trim();
+      if (!jobId || jobId.length > 100) {
+        return res.status(400).json({detail: 'Nieprawidłowy identyfikator zadania.'});
+      }
+      const resDel = await deleteUserImportLog(req.user!.uid, jobId);
+      if (!resDel.deleted) {
+        return res.status(400).json({detail: 'Nie udało się usunąć wpisu logu (zadanie może nadal działać lub nie istnieje).'});
+      }
+      taskQueue.removeFinishedUserJobs(req.user!.uid, {jobIds: [jobId]});
+      res.json({ok: true, job_id: jobId});
+    } catch (err) {
+      res.status(400).json({detail: (err as Error).message});
+    }
+  });
+
+  app.get('/api/search/global', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const q = String(req.query.q || '').trim().slice(0, 160);
+      if (!q) {
+        return res.json({query: '', videos: [], models: []});
+      }
+      const [videos, modelsData] = await Promise.all([
+        searchGlobalVideos(req.user!.uid, q, 15),
+        listUserModelSubpages(req.user!.uid, {page: 1, perPage: 12, q}),
+      ]);
+      const models = (modelsData.models || []).map((m) => ({
+        slug: m.slug,
+        display_name: m.display_name,
+        avatar_url: m.avatar_url || null,
+        availability_status: m.is_live ? 'online' : m.status === 'offline' ? 'offline' : 'catalog',
+        videos_count: m.records_count || m.videos_count || 0,
+        source_sites: m.source_sites,
+        categories: (m.categories || []).slice(0, 4),
+      }));
+      res.json({query: q, videos, models});
     } catch (err) {
       res.status(500).json({detail: (err as Error).message});
     }
@@ -647,6 +856,33 @@ async function startServer() {
     }
   });
 
+  app.put('/api/schedules/:id', requireAuth, async (req: AuthRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id < 1) return res.status(400).json({detail: 'Nieprawidłowe ID harmonogramu.'});
+    try {
+      const body = req.body || {};
+      const rawJobType = String(body.job_type || '').trim();
+      if (!isValidScheduleJobType(rawJobType)) {
+        return res.status(400).json({detail: `Nieobsługiwany typ harmonogramu: '${rawJobType}'.`});
+      }
+      const rawConfig = (body.config && typeof body.config === 'object' ? body.config : {}) as Record<string, unknown>;
+      const normalizedConfig = await validateAndNormalizeScheduleConfig(rawJobType, rawConfig);
+      const updated = await updateSyncSchedule(req.user!.uid, id, {
+        name: String(body.name || ''),
+        jobType: rawJobType,
+        config: normalizedConfig,
+        intervalHours: Number(body.interval_hours || 24),
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+      });
+      if (!updated) {
+        return res.status(404).json({detail: 'Nie znaleziono harmonogramu lub brak uprawnień.'});
+      }
+      res.json({ok: true, schedule: updated});
+    } catch (err) {
+      res.status(400).json({detail: (err as Error).message});
+    }
+  });
+
   app.patch('/api/schedules/:id', requireAuth, async (req: AuthRequest, res) => {
     const id = Number(req.params.id);
     if (Number.isNaN(id)) return res.status(400).json({detail: 'Nieprawidłowe ID.'});
@@ -691,8 +927,79 @@ async function startServer() {
       if (!name) {
         return res.status(400).json({detail: 'Nazwa szablonu jest wymagana.'});
       }
+      for (const rule of mapping) {
+        if (rule.target_table || rule.json_path) {
+          const check = isValidDdlTarget(
+            rule.target_table || 'source_videos',
+            rule.target_column,
+            rule.json_path,
+          );
+          if (!check.ok) {
+            return res.status(400).json({detail: check.reason || 'Nieprawidłowy cel DDL dla szablonu mapowania.'});
+          }
+        }
+      }
       const savedId = await saveUserTemplate(req.user!.uid, name, endpoint, description, mapping);
       res.json({ok: true, id: savedId});
+    } catch (err) {
+      res.status(400).json({detail: (err as Error).message});
+    }
+  });
+
+  app.get('/api/davisporn/contract', requireAuth, (_req: AuthRequest, res) => {
+    res.json({
+      schema_sha256: DAVISPORN_CONTRACT.schema_sha256,
+      catalog_sha256: DAVISPORN_CONTRACT.catalog_sha256,
+      table_count: DAVISPORN_CONTRACT.table_count,
+      target_options: DAVISPORN_TARGET_OPTIONS,
+      source_mappings_count: DAVISPORN_CONTRACT.source_mappings.length,
+      field_mappings_count: DAVISPORN_CONTRACT.field_mappings.length,
+      source_mappings: DAVISPORN_CONTRACT.source_mappings,
+    });
+  });
+
+  app.post('/api/templates/repair', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const report = await repairDefaultTemplatesForUser(req.user!.uid);
+      const templates = await getUserTemplates(req.user!.uid);
+      res.json({ok: true, ...report, templates});
+    } catch (err) {
+      res.status(500).json({detail: (err as Error).message});
+    }
+  });
+
+  app.post('/api/templates/import', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const {templates: parsedTemplates, skipped} = parseAndValidateTemplatesBackup(req.body);
+      for (const tpl of parsedTemplates) {
+        for (const rule of tpl.mapping) {
+          if (rule.target_table || rule.json_path) {
+            const check = isValidDdlTarget(
+              rule.target_table || 'source_videos',
+              rule.target_column,
+              rule.json_path,
+            );
+            if (!check.ok) {
+              return res.status(400).json({
+                detail: `Szablon „${tpl.name}”: ${check.reason || 'Nieprawidłowy cel DDL dla reguły mapowania.'}`,
+              });
+            }
+          }
+        }
+      }
+      let importedCount = 0;
+      for (const tpl of parsedTemplates) {
+        await saveUserTemplate(
+          req.user!.uid,
+          tpl.name,
+          tpl.endpoint,
+          tpl.description,
+          tpl.mapping,
+        );
+        importedCount += 1;
+      }
+      const templates = await getUserTemplates(req.user!.uid);
+      res.json({ok: true, imported_count: importedCount, skipped, templates});
     } catch (err) {
       res.status(400).json({detail: (err as Error).message});
     }
@@ -753,11 +1060,9 @@ async function startServer() {
   // -----------------------------------------------------------------------
   app.get('/api/videos', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const filters = parseVideoQueryFilters(req.query as Record<string, unknown>);
       const result = await queryVideos(req.user!.uid, {
-        q: String(req.query.q || '').trim(),
-        status: String(req.query.status || '').trim(),
-        hd: String(req.query.hd || '').trim(),
-        emptyCol: String(req.query.empty_col || '').trim(),
+        ...filters,
         page: Math.max(1, Number(req.query.page || 1)),
         perPage: Math.max(1, Math.min(200, Number(req.query.per_page || 25))),
         sort: String(req.query.sort || 'updated_at'),
@@ -765,7 +1070,128 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
+      const msg = (err as Error).message;
+      const isBadInput = msg.includes('Nieprawidłowa nazwa kolumny') || msg.includes('Nieprawidłowy format');
+      res.status(isBadInput ? 400 : 500).json({detail: msg});
+    }
+  });
+
+  app.get('/api/videos/facets', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const limit = Math.max(10, Math.min(200, Number(req.query.limit || 80)));
+      const facets = await collectVideoFilterFacets(req.user!.uid, limit);
+      res.json(facets);
+    } catch (err) {
       res.status(500).json({detail: (err as Error).message});
+    }
+  });
+
+  app.post('/api/videos/semantic-tags/generate', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const externalIds = Array.isArray(req.body?.external_ids)
+        ? req.body.external_ids.map((s: unknown) => String(s || '').trim()).filter(Boolean)
+        : undefined;
+      const limit = Math.max(1, Math.min(30, Number(req.body?.limit || 15)));
+      const onlyMissing = req.body?.only_missing !== false;
+
+      const rows = await queryVideosForSemanticTagging(uid, {
+        externalIds,
+        limit,
+        onlyMissing,
+      });
+
+      if (rows.length === 0) {
+        return res.json({
+          updated_count: 0,
+          processed_count: 0,
+          model_used: 'gemini-4-hydrogen',
+          items: [],
+        });
+      }
+
+      const generated = await generateSemanticTagsForVideos(
+        rows.map((r) => ({
+          external_id: String(r.external_id || ''),
+          title: String(r.title || r.external_id || ''),
+          categories: r.categories ? String(r.categories) : null,
+          keywords: r.keywords ? String(r.keywords) : null,
+          pornstars: r.pornstars ? String(r.pornstars) : null,
+          quality_max: r.quality_max ? String(r.quality_max) : null,
+          length_sec: typeof r.length_sec === 'number' ? r.length_sec : Number(r.length_sec) || null,
+        })),
+      );
+
+      const colMap = await getUserColumnMap(uid);
+      if (!colMap.semantic_tags) {
+        await addUserSchemaColumn(uid, 'semantic_tags', 'Tagi semantyczne (AI)', 'TEXT', true, null, false);
+      }
+
+      const updates = generated.items.map((item) => ({
+        externalId: item.external_id,
+        fields: {
+          semantic_tags: item.semantic_tags.join(', '),
+          semantic_topic: item.semantic_topic,
+          semantic_model: generated.modelUsed,
+        },
+      }));
+
+      const updatedCount = updates.length > 0 ? await updateVideoFieldsBatch(uid, updates) : 0;
+      const titleByExt = new Map(rows.map((r) => [String(r.external_id || ''), String(r.title || r.external_id || '')]));
+
+      res.json({
+        updated_count: updatedCount,
+        processed_count: rows.length,
+        model_used: generated.modelUsed,
+        items: generated.items.map((item) => ({
+          external_id: item.external_id,
+          title: titleByExt.get(item.external_id) || item.external_id,
+          semantic_tags: item.semantic_tags,
+          semantic_topic: item.semantic_topic,
+        })),
+      });
+    } catch (err) {
+      const mapped = getHttpStatusForError(err, 500);
+      res.status(mapped.status).json({
+        detail: mapped.detail,
+        ...(mapped.code ? {code: mapped.code} : {}),
+        ...(mapped.retry_after_seconds != null ? {retry_after_seconds: mapped.retry_after_seconds} : {}),
+      });
+    }
+  });
+
+  app.post('/api/videos/semantic-filter', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const query = String(req.body?.query || '').trim();
+      if (!query) {
+        return res.status(400).json({detail: 'Wpisz opis lub zapytanie semantyczne do zinterpretowania przez Gemini.'});
+      }
+
+      const facets = await collectVideoFilterFacets(uid, 80);
+      const interpreted = await interpretSemanticFilterQuery({
+        query,
+        availableSemanticTags: facets.semantic_tags.map((t) => t.value),
+        availableTags: facets.tags.map((t) => t.value),
+        availableCategories: facets.categories.map((c) => c.value),
+      });
+
+      res.json({
+        query,
+        semantic_tags: interpreted.semantic_tags,
+        match_mode: interpreted.match_mode,
+        suggested_quality_tier: interpreted.suggested_quality_tier,
+        suggested_duration_preset: interpreted.suggested_duration_preset,
+        reasoning: interpreted.reasoning,
+        model_used: interpreted.model_used,
+      });
+    } catch (err) {
+      const mapped = getHttpStatusForError(err, 500);
+      res.status(mapped.status).json({
+        detail: mapped.detail,
+        ...(mapped.code ? {code: mapped.code} : {}),
+        ...(mapped.retry_after_seconds != null ? {retry_after_seconds: mapped.retry_after_seconds} : {}),
+      });
     }
   });
 
@@ -902,7 +1328,12 @@ async function startServer() {
       );
       res.json(result);
     } catch (err) {
-      res.status(400).json({detail: (err as Error).message});
+      const mapped = getHttpStatusForError(err, 400);
+      res.status(mapped.status).json({
+        detail: mapped.detail,
+        ...(mapped.code ? {code: mapped.code} : {}),
+        ...(mapped.retry_after_seconds != null ? {retry_after_seconds: mapped.retry_after_seconds} : {}),
+      });
     }
   });
 
@@ -911,7 +1342,12 @@ async function startServer() {
       const job = await enqueueThumbnailOcr(req.user!.uid, req.body);
       res.json(job);
     } catch (err) {
-      res.status(400).json({detail: (err as Error).message});
+      const mapped = getHttpStatusForError(err, 400);
+      res.status(mapped.status).json({
+        detail: mapped.detail,
+        ...(mapped.code ? {code: mapped.code} : {}),
+        ...(mapped.retry_after_seconds != null ? {retry_after_seconds: mapped.retry_after_seconds} : {}),
+      });
     }
   });
 
@@ -920,7 +1356,12 @@ async function startServer() {
       const result = await analyzeThumbnailUrlsOcr(req.user!.uid, req.body);
       res.json(result);
     } catch (err) {
-      res.status(400).json({detail: (err as Error).message});
+      const mapped = getHttpStatusForError(err, 400);
+      res.status(mapped.status).json({
+        detail: mapped.detail,
+        ...(mapped.code ? {code: mapped.code} : {}),
+        ...(mapped.retry_after_seconds != null ? {retry_after_seconds: mapped.retry_after_seconds} : {}),
+      });
     }
   });
 
@@ -938,7 +1379,12 @@ async function startServer() {
       const job = await enqueueBatchImageGeneration(req.user!.uid, req.body);
       res.json(job);
     } catch (err) {
-      res.status(400).json({detail: (err as Error).message});
+      const mapped = getHttpStatusForError(err, 400);
+      res.status(mapped.status).json({
+        detail: mapped.detail,
+        ...(mapped.code ? {code: mapped.code} : {}),
+        ...(mapped.retry_after_seconds != null ? {retry_after_seconds: mapped.retry_after_seconds} : {}),
+      });
     }
   });
 
@@ -1171,11 +1617,8 @@ async function startServer() {
   app.get('/api/export', requireAuth, async (req: AuthRequest, res) => {
     try {
       const fmt = String(req.query.format || 'csv').toLowerCase();
-      const rows = await exportUserVideos(req.user!.uid, {
-        q: String(req.query.q || '').trim(),
-        status: String(req.query.status || '').trim(),
-        emptyCol: String(req.query.empty_col || '').trim(),
-      });
+      const filters = parseVideoQueryFilters(req.query as Record<string, unknown>);
+      const rows = await exportUserVideos(req.user!.uid, filters);
       const {data, mime} = exportRowsToBytes(rows, fmt);
       const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 15);
       res.setHeader('Content-Type', mime);
@@ -1263,7 +1706,12 @@ async function startServer() {
       );
       res.json({result});
     } catch (err) {
-      res.status(400).json({detail: (err as Error).message});
+      const mapped = getHttpStatusForError(err, 400);
+      res.status(mapped.status).json({
+        detail: mapped.detail,
+        ...(mapped.code ? {code: mapped.code} : {}),
+        ...(mapped.retry_after_seconds != null ? {retry_after_seconds: mapped.retry_after_seconds} : {}),
+      });
     }
   });
 
@@ -1335,7 +1783,12 @@ async function startServer() {
 
       res.json({matches});
     } catch (err) {
-      res.status(400).json({detail: (err as Error).message});
+      const mapped = getHttpStatusForError(err, 400);
+      res.status(mapped.status).json({
+        detail: mapped.detail,
+        ...(mapped.code ? {code: mapped.code} : {}),
+        ...(mapped.retry_after_seconds != null ? {retry_after_seconds: mapped.retry_after_seconds} : {}),
+      });
     }
   });
 
@@ -1349,7 +1802,12 @@ async function startServer() {
       await saveAiWorkspaceItem(req.user!.uid, 'search_grounding', query.slice(0, 120), query, result);
       res.json(result);
     } catch (err) {
-      res.status(400).json({detail: (err as Error).message});
+      const mapped = getHttpStatusForError(err, 400);
+      res.status(mapped.status).json({
+        detail: mapped.detail,
+        ...(mapped.code ? {code: mapped.code} : {}),
+        ...(mapped.retry_after_seconds != null ? {retry_after_seconds: mapped.retry_after_seconds} : {}),
+      });
     }
   });
 
@@ -1374,7 +1832,12 @@ async function startServer() {
       });
       res.json(started);
     } catch (err) {
-      res.status(400).json({detail: (err as Error).message});
+      const mapped = getHttpStatusForError(err, 400);
+      res.status(mapped.status).json({
+        detail: mapped.detail,
+        ...(mapped.code ? {code: mapped.code} : {}),
+        ...(mapped.retry_after_seconds != null ? {retry_after_seconds: mapped.retry_after_seconds} : {}),
+      });
     }
   });
 
@@ -1394,7 +1857,12 @@ async function startServer() {
       }
       res.json(data);
     } catch (err) {
-      res.status(400).json({detail: (err as Error).message});
+      const mapped = getHttpStatusForError(err, 400);
+      res.status(mapped.status).json({
+        detail: mapped.detail,
+        ...(mapped.code ? {code: mapped.code} : {}),
+        ...(mapped.retry_after_seconds != null ? {retry_after_seconds: mapped.retry_after_seconds} : {}),
+      });
     }
   });
 
@@ -1455,7 +1923,12 @@ async function startServer() {
 
         res.json(result);
       } catch (err) {
-        res.status(400).json({detail: (err as Error).message});
+        const mapped = getHttpStatusForError(err, 400);
+        res.status(mapped.status).json({
+          detail: mapped.detail,
+          ...(mapped.code ? {code: mapped.code} : {}),
+          ...(mapped.retry_after_seconds != null ? {retry_after_seconds: mapped.retry_after_seconds} : {}),
+        });
       }
     },
   );
@@ -1529,7 +2002,12 @@ async function startServer() {
 
         res.json(started);
       } catch (err) {
-        res.status(400).json({detail: (err as Error).message});
+        const mapped = getHttpStatusForError(err, 400);
+        res.status(mapped.status).json({
+          detail: mapped.detail,
+          ...(mapped.code ? {code: mapped.code} : {}),
+          ...(mapped.retry_after_seconds != null ? {retry_after_seconds: mapped.retry_after_seconds} : {}),
+        });
       }
     },
   );
@@ -1584,7 +2062,12 @@ async function startServer() {
         sizeBytes: rendered.sizeBytes,
       });
     } catch (err) {
-      res.status(400).json({detail: (err as Error).message});
+      const mapped = getHttpStatusForError(err, 400);
+      res.status(mapped.status).json({
+        detail: mapped.detail,
+        ...(mapped.code ? {code: mapped.code} : {}),
+        ...(mapped.retry_after_seconds != null ? {retry_after_seconds: mapped.retry_after_seconds} : {}),
+      });
     }
   });
 
@@ -1604,7 +2087,12 @@ async function startServer() {
       }
       res.json(data);
     } catch (err) {
-      res.status(400).json({detail: (err as Error).message});
+      const mapped = getHttpStatusForError(err, 400);
+      res.status(mapped.status).json({
+        detail: mapped.detail,
+        ...(mapped.code ? {code: mapped.code} : {}),
+        ...(mapped.retry_after_seconds != null ? {retry_after_seconds: mapped.retry_after_seconds} : {}),
+      });
     }
   });
 
@@ -1628,7 +2116,12 @@ async function startServer() {
       );
       res.json(result);
     } catch (err) {
-      res.status(400).json({detail: (err as Error).message});
+      const mapped = getHttpStatusForError(err, 400);
+      res.status(mapped.status).json({
+        detail: mapped.detail,
+        ...(mapped.code ? {code: mapped.code} : {}),
+        ...(mapped.retry_after_seconds != null ? {retry_after_seconds: mapped.retry_after_seconds} : {}),
+      });
     }
   });
 
@@ -1646,7 +2139,12 @@ async function startServer() {
       await saveAiWorkspaceItem(req.user!.uid, 'decision', inputText.slice(0, 120), inputText, result);
       res.json(result);
     } catch (err) {
-      res.status(400).json({detail: (err as Error).message});
+      const mapped = getHttpStatusForError(err, 400);
+      res.status(mapped.status).json({
+        detail: mapped.detail,
+        ...(mapped.code ? {code: mapped.code} : {}),
+        ...(mapped.retry_after_seconds != null ? {retry_after_seconds: mapped.retry_after_seconds} : {}),
+      });
     }
   });
 
@@ -1714,11 +2212,29 @@ async function startServer() {
             ? String(body.file_token)
             : 'Nieznany feed CSV';
 
+      const feedHintLow = feedHint.toLowerCase();
+      const firstRow = sampleRows[0] || {};
+      const inferredEntityType =
+        body.entity_type === 'performer' ||
+        body.entity_type === 'video' ||
+        body.entity_type === 'live_room' ||
+        body.entity_type === 'term'
+          ? body.entity_type
+          : String(firstRow.record_type || '').toLowerCase() === 'star_profile' ||
+              feedHintLow.includes('stars_detailed') ||
+              feedHintLow.includes('pornhub_stars') ||
+              feedHintLow.includes('pornhub_db_stars') ||
+              feedHintLow.includes('/pornstars/') ||
+              (('star_name' in firstRow || 'videos_count_all' in firstRow) && !('length_sec' in firstRow))
+            ? 'performer'
+            : null;
+
       const result = await suggestSmartMappingWithGemini({
         sourceFields,
         sampleRows,
         targetColumns,
         feedHint,
+        davispornEntityType: inferredEntityType,
       });
 
       await saveAiWorkspaceItem(uid, 'smart_mapper', `Smart Mapper: ${feedHint.slice(0, 90)}`, feedHint, {
@@ -1734,7 +2250,12 @@ async function startServer() {
         schema_columns_count: targetColumns.length,
       });
     } catch (err) {
-      res.status(400).json({detail: (err as Error).message});
+      const mapped = getHttpStatusForError(err, 400);
+      res.status(mapped.status).json({
+        detail: mapped.detail,
+        ...(mapped.code ? {code: mapped.code} : {}),
+        ...(mapped.retry_after_seconds != null ? {retry_after_seconds: mapped.retry_after_seconds} : {}),
+      });
     }
   });
 
@@ -1759,13 +2280,20 @@ async function startServer() {
     next();
   });
 
+  const server = http.createServer(app);
+  let viteInstance: Awaited<ReturnType<typeof createViteServer>> | null = null;
+
   // Vite middleware in dev, static dist in prod
   if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
-      server: {middlewareMode: true},
+    viteInstance = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+      },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
+    app.use(viteInstance.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
@@ -1774,7 +2302,6 @@ async function startServer() {
     });
   }
 
-  const server = http.createServer(app);
   const wss = new WebSocketServer({noServer: true});
 
   server.on('upgrade', (req, socket, head) => {
@@ -1801,12 +2328,24 @@ async function startServer() {
       try {
         const msg = JSON.parse(raw.toString()) as {type?: string; token?: string; data?: string};
         if (msg.type === 'auth') {
-          if (!msg.token) {
+          if (typeof msg.token !== 'string') {
             ws.send(JSON.stringify({type: 'error', message: 'Brak tokenu autoryzacyjnego.'}));
             ws.close();
             return;
           }
-          await adminAuth.verifyIdToken(msg.token);
+          const precheck = inspectBearerJwtStructure(msg.token);
+          if (!precheck.ok) {
+            ws.send(JSON.stringify({type: 'error', message: precheck.detail || 'Nieprawidłowy token autoryzacyjny.'}));
+            ws.close();
+            return;
+          }
+          try {
+            await adminAuth.verifyIdToken(msg.token);
+          } catch {
+            ws.send(JSON.stringify({type: 'error', message: 'Sesja wygasła lub token jest nieprawidłowy.'}));
+            ws.close();
+            return;
+          }
           authenticated = true;
           clearTimeout(authTimeout);
           liveSession = await openLiveTranscriptionSession({
@@ -1822,7 +2361,7 @@ async function startServer() {
             },
             onError: (err) => {
               if (ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({type: 'error', message: String((err as Error)?.message || err)}));
+                ws.send(JSON.stringify({type: 'error', message: normalizeGeminiError(err).message}));
               }
             },
             onClose: () => {
@@ -1855,7 +2394,7 @@ async function startServer() {
         }
       } catch (err) {
         if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({type: 'error', message: (err as Error).message || 'Błąd sesji transkrypcji.'}));
+          ws.send(JSON.stringify({type: 'error', message: normalizeGeminiError(err).message || 'Błąd sesji transkrypcji.'}));
         }
       }
     });
@@ -1871,8 +2410,29 @@ async function startServer() {
     });
   });
 
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`Port ${settings.port} is already in use; exiting cleanly.`);
+      process.exit(1);
+    }
+    console.error('HTTP server error:', err);
+    process.exit(1);
+  });
+
+  const shutdown = () => {
+    wss.close();
+    void viteInstance?.close().catch(() => {});
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+
   server.listen(settings.port, '0.0.0.0', () => {
     console.log(`Davis Porn Feed Importer server listening on http://0.0.0.0:${settings.port}`);
+    void warmUpDatabasePools().then(() => markInterruptedJobsOnBoot());
   });
 }
 

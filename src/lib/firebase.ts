@@ -1,5 +1,5 @@
-import {initializeApp} from 'firebase/app';
-import {getAuth, GoogleAuthProvider} from 'firebase/auth';
+import {getApp, getApps, initializeApp, type FirebaseOptions} from 'firebase/app';
+import {browserPopupRedirectResolver, getAuth, GoogleAuthProvider} from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const WORKSPACE_SCOPES = [
@@ -34,9 +34,30 @@ export const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/gmail.settings.sharing',
 ];
 
-const app = initializeApp(firebaseConfig);
+function buildClientFirebaseOptions(): FirebaseOptions {
+  const opts: FirebaseOptions = {
+    apiKey: firebaseConfig.apiKey,
+    authDomain: firebaseConfig.authDomain,
+    projectId: firebaseConfig.projectId,
+    storageBucket: firebaseConfig.storageBucket,
+    messagingSenderId: firebaseConfig.messagingSenderId,
+    appId: firebaseConfig.appId,
+  };
+  if (firebaseConfig.measurementId && firebaseConfig.measurementId.trim()) {
+    opts.measurementId = firebaseConfig.measurementId.trim();
+  }
+  return opts;
+}
+
+const app = getApps().length ? getApp() : initializeApp(buildClientFirebaseOptions());
 export const auth = getAuth(app);
+export const popupRedirectResolver = browserPopupRedirectResolver;
+
+export const basicGoogleAuthProvider = new GoogleAuthProvider();
+basicGoogleAuthProvider.setCustomParameters({prompt: 'select_account'});
+
 export const googleAuthProvider = new GoogleAuthProvider();
 for (const scope of WORKSPACE_SCOPES) {
   googleAuthProvider.addScope(scope);
 }
+googleAuthProvider.setCustomParameters({prompt: 'consent select_account'});

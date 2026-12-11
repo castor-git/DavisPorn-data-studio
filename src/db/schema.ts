@@ -210,13 +210,17 @@ export const feedHttpCache = pgTable(
       .notNull()
       .references(() => users.uid),
     feedUrl: text('feed_url').notNull(),
+    feedUrlHash: text('feed_url_hash').notNull().default(''),
     etag: text('etag'),
     lastModified: text('last_modified'),
     contentHash: text('content_hash'),
     lastRecordCount: integer('last_record_count').notNull().default(0),
     lastCheckedAt: timestamp('last_checked_at').defaultNow(),
   },
-  (table) => [uniqueIndex('feed_http_cache_user_url_idx').on(table.userUid, table.feedUrl)],
+  (table) => [
+    uniqueIndex('feed_http_cache_user_url_hash_idx').on(table.userUid, table.feedUrlHash),
+    index('feed_http_cache_user_checked_idx').on(table.userUid, table.lastCheckedAt),
+  ],
 );
 
 export const auditLogs = pgTable(

@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import {ProxyAgent} from 'undici';
+import {fetch as undiciFetch, ProxyAgent} from 'undici';
 import {matchesDurationFilter, normalizeDurationMinutes} from '../shared/durationFilter.ts';
 import {
   applyLowBitrateFlagToMapped,
@@ -22,14 +22,31 @@ import {
   upsertVideosBatch,
 } from '../src/db/studioRepo.ts';
 import type {FeedValidationResultDto, ValidationCandidate} from '../shared/dataValidation.ts';
+import {
+  type DavispornEntityType,
+  extractResolutionDimensions,
+  normalizeBooleanStrict,
+  normalizeDurationSeconds,
+  normalizeNonNegativeBigInt,
+  normalizeRating,
+  parseTemporalValue,
+  type RatingScale,
+  resolveHomonymTargets,
+  resolveMappingRule,
+  sanitizeEmbedHtml,
+  validateProviderUrl,
+} from '../shared/davispornMappingEngine.ts';
 import {settings} from './config.ts';
 import {
   computeVideoContentChecksum,
   isVideoRecordForChecksum,
   StreamingChecksumTracker,
 } from './contentChecksum.ts';
+import {apiTelemetry} from './apiTelemetryService.ts';
 import {enrichVideosCategoriesAndTagsWithGemini} from './geminiService.ts';
 import {type JobState, taskQueue} from './taskQueue.ts';
+import {buildXhamsterKeywords, joinCommaValues} from '../shared/xhamsterFeeds.ts';
+import {splitXhamsterSpaceSeparatedChannels} from './xhamsterCategorySplitter.ts';
 
 export {type JobState, taskQueue as jobManager};
 
@@ -94,18 +111,13 @@ export function applyTransform(value: unknown, transform: string, targetSqlType?
       return {val: JSON.stringify(value)};
     }
     case 'join_comma': {
-      if (Array.isArray(value)) {
-        return {
-          val: value
-            .map((item) =>
-              typeof item === 'object' && item !== null
-                ? String((item as Record<string, unknown>).name ?? (item as Record<string, unknown>).id ?? JSON.stringify(item))
-                : String(item),
-            )
-            .join(', '),
-        };
-      }
-      return {val: String(value)};
+      const joined = joinCommaValues(value);
+      return {val: joined || null};
+    }
+    case 'xhamster_split_tags':
+    case 'split_tags': {
+      const splitArr = splitXhamsterSpaceSeparatedChannels(value);
+      return {val: splitArr.join(', ') || null};
     }
     case 'strip': {
       return {val: String(value).trim()};
@@ -238,10 +250,42 @@ export function mapRecord(
       continue;
     }
 
+    const transformName = (rule.transform || 'none').trim();
+    if (transformName === 'xhamster_keywords') {
+      const hasSeparateTagSource = rawItem.tags_list !== undefined || rawItem.tags !== undefined;
+      const computedKeywords = buildXhamsterKeywords({
+        pornstars:
+          rawItem.pornstars ??
+          rawItem.models_list ??
+          rawItem.models ??
+          rawItem.stars ??
+          rawItem.actors ??
+          mapped.pornstars,
+        tags: hasSeparateTagSource
+          ? (rawItem.tags_list ?? rawItem.tags)
+          : (rawItem.tag ?? rawItem.keywords),
+        categories:
+          rawItem.categories_list ??
+          rawItem.categories ??
+          rawItem.chs ??
+          rawItem.channels ??
+          rawItem.channel ??
+          mapped.categories,
+        fallbackKeywords: hasSeparateTagSource ? (rawItem.tags_list ?? rawItem.tags) : rawItem.keywords,
+      });
+      mapped[targetCol] = computedKeywords || null;
+      continue;
+    }
+
     const rawVal = extractByPath(rawItem, rule.source_path);
-    const {val, warning} = applyTransform(rawVal, rule.transform || 'none', colMap[targetCol].sql_type);
+    const {val, warning} = applyTransform(rawVal, transformName, colMap[targetCol].sql_type);
     if (warning) warnings.push(`${rule.source_path} -> ${targetCol}: ${warning}`);
-    mapped[targetCol] = val;
+    if ((targetCol === 'embed' || targetCol === 'embed_url' || targetCol === 'embed_html') && typeof val === 'string' && val.includes('<')) {
+      const sanitized = sanitizeEmbedHtml(val);
+      mapped[targetCol] = targetCol === 'embed_url' ? sanitized.embed_url : sanitized.embed_html || sanitized.embed_url;
+    } else {
+      mapped[targetCol] = val;
+    }
   }
 
   if (colMap.gender && (mapped.gender === undefined || mapped.gender === null || String(mapped.gender).trim() === '')) {
@@ -280,28 +324,248 @@ export function mapRecord(
     }
   }
 
+  const isStarProfile = String(rawItem.record_type || '').trim().toLowerCase() === 'star_profile';
+
   if (colMap.profile_image) {
     const currentProfileImg = String(mapped.profile_image ?? '').trim();
     if (!currentProfileImg) {
       if (starThumbCandidate) mapped.profile_image = starThumbCandidate;
     } else if (
-      rawItem.record_type === 'star_profile' &&
+      isStarProfile &&
       currentProfileImg.toLowerCase().includes('/videos/')
     ) {
       mapped.profile_image = starThumbCandidate || null;
     }
   }
 
-  if (mapped.external_id === undefined || mapped.external_id === null || mapped.external_id === '') {
-    if (rawItem.id !== undefined && rawItem.id !== null) {
-      mapped.external_id = String(rawItem.id);
+  if (colMap.sample_frame) {
+    const currentSample = String(mapped.sample_frame ?? '').trim();
+    if (!currentSample && rawItem.video_thumb_sample) {
+      const sampleStr = String(rawItem.video_thumb_sample).trim();
+      if (sampleStr) mapped.sample_frame = sampleStr;
+    }
+  }
+
+  if (isStarProfile) {
+    if (colMap.display_name && !String(mapped.display_name ?? '').trim()) {
+      const fallbackName = String(
+        rawItem.star_name ?? nestedStar?.star_name ?? rawItem.name ?? rawItem.title ?? '',
+      ).trim();
+      if (fallbackName) mapped.display_name = fallbackName;
+    }
+    if (colMap.profile_url && !String(mapped.profile_url ?? '').trim()) {
+      const fallbackProfileUrl = String(
+        rawItem.star_url ?? nestedStar?.star_url ?? rawItem.profile_page_url ?? rawItem.url ?? '',
+      ).trim();
+      if (fallbackProfileUrl) mapped.profile_url = fallbackProfileUrl;
+    }
+    if (colMap.availability_status && !String(mapped.availability_status ?? '').trim() && rawItem.api_status) {
+      mapped.availability_status = String(rawItem.api_status).trim();
+    }
+  }
+
+  if (mapped.external_id === undefined || mapped.external_id === null || String(mapped.external_id).trim() === '') {
+    const fallbackId = rawItem.external_id ?? rawItem.id ?? rawItem.video_id ?? rawItem.viewkey ?? rawItem.guid ?? rawItem.slug ?? rawItem.url;
+    if (fallbackId !== undefined && fallbackId !== null && String(fallbackId).trim() !== '') {
+      mapped.external_id = String(fallbackId).trim();
     }
   } else {
-    mapped.external_id = String(mapped.external_id);
+    mapped.external_id = String(mapped.external_id).trim();
+  }
+
+  if (colMap.title && (mapped.title === undefined || mapped.title === null || String(mapped.title).trim() === '') && !isStarProfile) {
+    const fallbackTitle = rawItem.title ?? rawItem.subject;
+    if (fallbackTitle !== undefined && fallbackTitle !== null) {
+      mapped.title = String(fallbackTitle).trim();
+    }
+  }
+
+  if (colMap.url && (mapped.url === undefined || mapped.url === null || String(mapped.url).trim() === '')) {
+    const fallbackUrl = rawItem.url ?? rawItem.link ?? rawItem.page;
+    if (fallbackUrl !== undefined && fallbackUrl !== null) {
+      mapped.url = String(fallbackUrl).trim();
+    }
   }
 
   mapped.raw_json = JSON.stringify(rawItem);
   return {mapped, warnings};
+}
+
+export interface ContextualMappedEntity {
+  entity_type: DavispornEntityType;
+  external_id: string | null;
+  table_payloads: Record<string, Record<string, unknown>>;
+  metadata: Record<string, unknown>;
+  warnings: string[];
+  rejected_reason?: string;
+}
+
+export function mapContextualRecord(
+  rawItem: Record<string, unknown>,
+  ctx: {
+    entityType: DavispornEntityType;
+    sourceName?: string | null;
+    sourceFormat?: string | null;
+    sourceEndpoint?: string | null;
+    durationUnitHint?: 'seconds' | 'minutes' | 'hms' | 'auto_explicit';
+    ratingScaleHint?: RatingScale;
+    timezoneHint?: string | null;
+    observedAt?: Date;
+  },
+): ContextualMappedEntity {
+  const table_payloads: Record<string, Record<string, unknown>> = {};
+  const metadata: Record<string, unknown> = {};
+  const warnings: string[] = [];
+  const observedAt = ctx.observedAt ?? new Date();
+
+  const setField = (table: string, column: string, val: unknown, jsonPath?: string) => {
+    if (!table_payloads[table]) table_payloads[table] = {};
+    if (jsonPath) {
+      const key = jsonPath.replace(/^\$\./, '');
+      const existing = (table_payloads[table][column] as Record<string, unknown> | undefined) ?? {};
+      existing[key] = val;
+      table_payloads[table][column] = existing;
+      return;
+    }
+    table_payloads[table][column] = val;
+  };
+
+  for (const [field, rawValue] of Object.entries(rawItem)) {
+    if (rawValue === undefined || rawValue === null || rawValue === '') continue;
+    const rule = resolveMappingRule({
+      sourceField: field,
+      entityType: ctx.entityType,
+      sourceName: ctx.sourceName,
+      sourceEndpoint: ctx.sourceEndpoint,
+      sourceFormat: ctx.sourceFormat,
+    });
+    const resolved = rule ?? resolveHomonymTargets({
+      sourceField: field,
+      entityType: ctx.entityType,
+      sourceName: ctx.sourceName,
+      sourceFormat: ctx.sourceFormat,
+    });
+
+    const primaryTarget = resolved.targets[0];
+    if (!primaryTarget) continue;
+
+    if (field === 'views' || field === 'view_count' || field === 'videos_count_all' || field === 'total_videos' || field === 'num_users' || field === 'subscribers') {
+      const parsedInt = normalizeNonNegativeBigInt(rawValue);
+      if (!parsedInt.valid) {
+        return {
+          entity_type: ctx.entityType,
+          external_id: rawItem.id ? String(rawItem.id) : null,
+          table_payloads,
+          metadata,
+          warnings,
+          rejected_reason: `Pole '${field}' przekracza dopuszczalny zakres lub nie jest nieujemną liczbą całkowitą.`,
+        };
+      }
+      setField(primaryTarget.table, primaryTarget.column, parsedInt.value, primaryTarget.json_path);
+      continue;
+    }
+
+    if (field === 'length_sec' || field === 'duration' || field === 'duration_sec' || field === 'runtime') {
+      const dur = normalizeDurationSeconds(rawValue, ctx.durationUnitHint ?? 'auto_explicit');
+      if (!dur.valid) {
+        return {
+          entity_type: ctx.entityType,
+          external_id: rawItem.id ? String(rawItem.id) : null,
+          table_payloads,
+          metadata,
+          warnings,
+          rejected_reason: dur.error || `Nieprawidłowy czas trwania dla pola '${field}'.`,
+        };
+      }
+      setField(primaryTarget.table, primaryTarget.column, dur.duration_seconds, primaryTarget.json_path);
+      continue;
+    }
+
+    if (field === 'rate' || field === 'rating' || field === 'vote_average') {
+      const rate = normalizeRating(rawValue, ctx.ratingScaleHint ?? 'unknown');
+      if (!rate.valid) {
+        warnings.push(`Nieprawidłowa ocena '${String(rawValue)}' w polu '${field}'.`);
+        continue;
+      }
+      setField('source_video_stats', 'rating_raw', rate.rating_raw);
+      setField('source_video_stats', 'rating_scale', rate.rating_scale);
+      setField('source_video_stats', 'rating_normalized', rate.rating_normalized);
+      continue;
+    }
+
+    if (field === 'is_hd' || field === 'hd') {
+      const b = normalizeBooleanStrict(rawValue);
+      if (b === null) {
+        warnings.push(`Niejednoznaczna flaga logiczna '${String(rawValue)}' w polu '${field}'.`);
+      } else {
+        setField(primaryTarget.table, primaryTarget.column, b, primaryTarget.json_path);
+      }
+      continue;
+    }
+
+    if (field === 'added' || field === 'publish_date' || field === 'pubdate' || field === 'published_at') {
+      const temporal = parseTemporalValue(rawValue, {
+        origin: 'reported',
+        timezoneHint: ctx.timezoneHint,
+      });
+      setField('source_videos', 'published_at', temporal.published_at);
+      setField('source_videos', 'published_date', temporal.published_date);
+      setField('source_videos', 'published_local_at', temporal.published_local_at);
+      setField('source_videos', 'published_timezone', temporal.published_timezone);
+      setField('source_videos', 'publication_precision', temporal.publication_precision);
+      setField('source_videos', 'publication_origin', temporal.publication_origin);
+      setField('source_videos', 'raw_published_value', temporal.raw_published_value);
+      continue;
+    }
+
+    if (field === 'quality' || field === 'quality_max' || field === 'resolution') {
+      const resInfo = extractResolutionDimensions(rawValue);
+      setField('source_videos', 'quality_label', resInfo.quality_label);
+      setField('source_videos', 'max_width', resInfo.max_width);
+      setField('source_videos', 'max_height', resInfo.max_height);
+      continue;
+    }
+
+    if (field === 'embed' || field === 'embed_url' || field === 'html') {
+      const emb = sanitizeEmbedHtml(rawValue);
+      if (emb.embed_url) setField('source_videos', 'embed_url', emb.embed_url);
+      if (emb.embed_html) setField('source_videos', 'embed_html', emb.embed_html);
+      if (emb.embed_width) setField('source_videos', 'embed_width', emb.embed_width);
+      if (emb.embed_height) setField('source_videos', 'embed_height', emb.embed_height);
+      continue;
+    }
+
+    if (field === 'url' || field === 'link' || field === 'video_url' || field === 'room_url') {
+      const safeUrl = validateProviderUrl(rawValue, false);
+      if (!safeUrl) {
+        warnings.push(`Odrzucono niebezpieczny/niepoprawny URL w polu '${field}'.`);
+        continue;
+      }
+      setField(primaryTarget.table, primaryTarget.column, safeUrl, primaryTarget.json_path);
+      continue;
+    }
+
+    setField(primaryTarget.table, primaryTarget.column, rawValue, primaryTarget.json_path);
+    metadata[field] = rawValue;
+  }
+
+  if (table_payloads.source_video_stats) {
+    table_payloads.source_video_stats.observed_at = observedAt;
+  }
+  if (table_payloads.live_room_state) {
+    table_payloads.live_room_state.observed_at = observedAt;
+  }
+
+  const externalIdCandidate =
+    rawItem.raw_id ?? rawItem.id ?? rawItem.video_id ?? rawItem.external_id ?? rawItem.username ?? rawItem.slug ?? null;
+
+  return {
+    entity_type: ctx.entityType,
+    external_id: externalIdCandidate !== null ? String(externalIdCandidate).trim() || null : null,
+    table_payloads,
+    metadata,
+    warnings,
+  };
 }
 
 function escapeCsvCell(val: unknown): string {
@@ -416,11 +680,22 @@ async function fetchEpornerApiPage(
       signal?.addEventListener('abort', onOuterAbort, {once: true});
 
       try {
+        const startedAt = Date.now();
         const dispatcher = externalProxyUrl ? new ProxyAgent(externalProxyUrl) : undefined;
-        const res = await fetch(targetUrl, {
+        const res = await undiciFetch(targetUrl, {
           headers: {'User-Agent': USER_AGENT, Accept: 'application/json'},
           signal: controller.signal,
           ...(dispatcher ? {dispatcher} : {}),
+        });
+        const durationMs = Date.now() - startedAt;
+        apiTelemetry.recordEvent({
+          service: 'eporner',
+          method: 'GET',
+          endpoint: `eporner.com/api/v2${endpoint}`,
+          statusCode: res.status,
+          durationMs,
+          errorCode: res.ok ? null : `HTTP_${res.status}`,
+          errorSummary: res.ok ? null : `HTTP ${res.status} z API Eporner`,
         });
         if (res.status === 429 || res.status >= 500) {
           throw new Error(`HTTP ${res.status} z API Eporner`);
@@ -443,7 +718,7 @@ async function fetchEpornerApiPage(
   throw lastErr || new Error('Nie udało się pobrać danych z API Eporner.');
 }
 
-function normalizeApiResponseItems(
+export function normalizeApiResponseItems(
   endpoint: string,
   payload: unknown,
 ): {items: Array<Record<string, unknown>>; totalPages: number | null} {
@@ -459,25 +734,58 @@ function normalizeApiResponseItems(
   if (typeof payload === 'object') {
     const obj = payload as Record<string, unknown>;
     if (Array.isArray(obj.videos)) {
+      const items = (obj.videos as Array<Record<string, unknown>>).map((item) =>
+        item && typeof item === 'object' ? {source_site: 'eporner.com', ...item} : item,
+      );
       return {
-        items: obj.videos as Array<Record<string, unknown>>,
+        items,
         totalPages: typeof obj.total_pages === 'number' ? obj.total_pages : null,
       };
     }
     if (Array.isArray(obj.removed)) {
       const items = (obj.removed as unknown[]).map((el) =>
-        typeof el === 'object' && el !== null ? (el as Record<string, unknown>) : {id: String(el), status: 'removed'},
+        typeof el === 'object' && el !== null
+          ? {source_site: 'eporner.com', ...(el as Record<string, unknown>)}
+          : {id: String(el), status: 'removed', source_site: 'eporner.com'},
       );
       return {items, totalPages: typeof obj.total_pages === 'number' ? obj.total_pages : 1};
     }
     if (Array.isArray(obj.categories)) {
-      return {items: obj.categories as Array<Record<string, unknown>>, totalPages: 1};
+      const items = (obj.categories as Array<Record<string, unknown>>).map((item) => {
+        if (item && typeof item === 'object' && !item.id && (item.slug || item.name)) {
+          const slugSource = String(item.slug || item.name)
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-+|-+$/g, '');
+          return {
+            source_site: 'eporner.com',
+            ...item,
+            id: slugSource ? `eporner:cat:${slugSource}` : item.id,
+          };
+        }
+        return item && typeof item === 'object' ? {source_site: 'eporner.com', ...item} : item;
+      });
+      return {items, totalPages: 1};
     }
     if (Array.isArray(obj.pornstars)) {
-      return {items: obj.pornstars as Array<Record<string, unknown>>, totalPages: 1};
+      const items = (obj.pornstars as Array<Record<string, unknown>>).map((item) => {
+        if (!item || typeof item !== 'object') return item;
+        const nameStr = String(item.name || item.star_name || '').trim();
+        const slugSource = String(item.slug || nameStr)
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '');
+        return {
+          record_type: 'star_profile',
+          source_site: 'eporner.com',
+          ...item,
+          ...(item.id ? {} : slugSource ? {id: `eporner:star:${slugSource}`} : {}),
+        };
+      });
+      return {items, totalPages: 1};
     }
     if (endpoint === '/video/id/' || endpoint === '/oembed/' || obj.id) {
-      return {items: [obj], totalPages: 1};
+      return {items: [{source_site: 'eporner.com', ...obj}], totalPages: 1};
     }
   }
 
@@ -587,9 +895,22 @@ export async function previewApiImport(
   }
 
   let aiAutoTaggedCount = 0;
+  let aiQuotaSkipped = false;
   if (useAiAutoTag && pendingRecords.length > 0) {
-    const aiRes = await enrichVideosCategoriesAndTagsWithGemini(pendingRecords);
+    const aiRes = await enrichVideosCategoriesAndTagsWithGemini(pendingRecords, {
+      graceful: true,
+      chunkSize: 30,
+    });
     aiAutoTaggedCount = aiRes.enrichedCount;
+    if (aiRes.quotaSkipped) {
+      aiQuotaSkipped = true;
+      const quotaWarn =
+        'Pominięto automatyczne tagowanie AI (wyczerpano chwilowy lub dzienny limit zapytań API Gemini) — podgląd pobrano bez dodatkowych tagów AI.';
+      if (!seenWarnings.has(quotaWarn)) {
+        seenWarnings.add(quotaWarn);
+        warnings.push(quotaWarn);
+      }
+    }
   }
 
   const records = pendingRecords.map((entry) => {
@@ -617,6 +938,7 @@ export async function previewApiImport(
       flagged_low_bitrate: flaggedLowBitrate,
       ai_auto_tag: useAiAutoTag,
       ai_auto_tagged_count: aiAutoTaggedCount,
+      ai_quota_skipped: aiQuotaSkipped,
     },
     warnings,
     detected_fields: Array.from(detectedFields).sort(),
@@ -745,6 +1067,8 @@ export async function startApiImportJob(
     preImportFilters?: Partial<PreImportFilterConfig> | Record<string, unknown>;
     aiAutoTag?: boolean;
     externalProxyUrl?: string | null;
+    resumeFromPage?: number | null;
+    initialState?: Partial<JobState>;
     onSuccess?: (state: JobState) => Promise<void> | void;
   },
 ): Promise<JobState> {
@@ -770,6 +1094,8 @@ export async function startApiImportJob(
     endpoint: opts.endpoint,
     mode: opts.mode,
     dedupMode: opts.dedupMode,
+    initialState: opts.initialState,
+    resumedFromPage: opts.resumeFromPage,
     paramsJson: JSON.stringify({
       params: opts.params,
       extra_params: opts.extraParams,
@@ -781,6 +1107,7 @@ export async function startApiImportJob(
       pre_import_filters: preImportFilters,
       ai_auto_tag: useAiAutoTag,
       external_proxy_url: opts.externalProxyUrl || null,
+      resumed_from_page: opts.resumeFromPage || null,
     }),
     mappingJson: JSON.stringify(opts.mappingRules),
     onSuccess: opts.onSuccess,
@@ -793,9 +1120,10 @@ export async function startApiImportJob(
         opts.endpoint === '/video/search/' && minHeight >= 720 && opts.params.lq === undefined
           ? {...opts.params, lq: '0'}
           : opts.params;
-      const startPage = Math.max(1, Number(baseParams.page || 1));
+      const startPage = Math.max(1, Number(opts.resumeFromPage || baseParams.page || 1));
       let currentPage = startPage;
       const isPaginated = opts.endpoint === '/video/search/';
+      let aiQuotaSkippedForJob = false;
 
       while (true) {
         if (ctx.isCancelled()) break;
@@ -873,8 +1201,15 @@ export async function startApiImportJob(
           batchEntries.push({raw: item, mapped, flagLowBitrate, detectedBitrateKbps});
         }
 
-        if (useAiAutoTag && batchEntries.length > 0 && !ctx.isCancelled()) {
-          await enrichVideosCategoriesAndTagsWithGemini(batchEntries);
+        if (useAiAutoTag && !aiQuotaSkippedForJob && batchEntries.length > 0 && !ctx.isCancelled()) {
+          const aiRes = await enrichVideosCategoriesAndTagsWithGemini(batchEntries, {
+            graceful: true,
+            chunkSize: 30,
+            signal: ctx.abortSignal,
+          });
+          if (aiRes.quotaSkipped) {
+            aiQuotaSkippedForJob = true;
+          }
         }
 
         const mappedBatch = batchEntries.map((entry) => {

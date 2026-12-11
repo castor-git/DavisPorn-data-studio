@@ -329,13 +329,23 @@ export async function findVideoForRedirect(
   };
 }
 
+export function computeFeedUrlHash(feedUrl: string): string {
+  return crypto.createHash('sha256').update(String(feedUrl || '').trim()).digest('hex');
+}
+
 export async function getFeedHttpCacheEntry(userUid: string, feedUrl: string) {
-  const rows = await db
-    .select()
-    .from(feedHttpCache)
-    .where(and(eq(feedHttpCache.userUid, userUid), eq(feedHttpCache.feedUrl, feedUrl)))
-    .limit(1);
-  return rows[0] || null;
+  try {
+    const hash = computeFeedUrlHash(feedUrl);
+    const rows = await db
+      .select()
+      .from(feedHttpCache)
+      .where(and(eq(feedHttpCache.userUid, userUid), eq(feedHttpCache.feedUrlHash, hash)))
+      .limit(1);
+    return rows[0] || null;
+  } catch (err) {
+    console.warn('[feedHttpCache] Failed to get cache entry:', (err as Error).message);
+    return null;
+  }
 }
 
 export async function upsertFeedHttpCacheEntry(opts: {
@@ -346,27 +356,34 @@ export async function upsertFeedHttpCacheEntry(opts: {
   contentHash?: string | null;
   lastRecordCount?: number;
 }) {
-  await db
-    .insert(feedHttpCache)
-    .values({
-      userUid: opts.userUid,
-      feedUrl: opts.feedUrl,
-      etag: opts.etag || null,
-      lastModified: opts.lastModified || null,
-      contentHash: opts.contentHash || null,
-      lastRecordCount: opts.lastRecordCount ?? 0,
-      lastCheckedAt: new Date(),
-    })
-    .onConflictDoUpdate({
-      target: [feedHttpCache.userUid, feedHttpCache.feedUrl],
-      set: {
+  try {
+    const hash = computeFeedUrlHash(opts.feedUrl);
+    await db
+      .insert(feedHttpCache)
+      .values({
+        userUid: opts.userUid,
+        feedUrl: opts.feedUrl,
+        feedUrlHash: hash,
         etag: opts.etag || null,
         lastModified: opts.lastModified || null,
         contentHash: opts.contentHash || null,
         lastRecordCount: opts.lastRecordCount ?? 0,
         lastCheckedAt: new Date(),
-      },
-    });
+      })
+      .onConflictDoUpdate({
+        target: [feedHttpCache.userUid, feedHttpCache.feedUrlHash],
+        set: {
+          feedUrl: opts.feedUrl,
+          etag: opts.etag || null,
+          lastModified: opts.lastModified || null,
+          contentHash: opts.contentHash || null,
+          lastRecordCount: opts.lastRecordCount ?? 0,
+          lastCheckedAt: new Date(),
+        },
+      });
+  } catch (err) {
+    console.warn('[feedHttpCache] Non-fatal cache upsert error:', (err as Error).message);
+  }
 }
 
 export async function listFeedHttpCache(userUid: string) {
@@ -388,12 +405,17 @@ export async function listFeedHttpCache(userUid: string) {
 }
 
 export async function clearFeedHttpCache(userUid: string, feedUrl?: string) {
-  if (feedUrl) {
-    await db
-      .delete(feedHttpCache)
-      .where(and(eq(feedHttpCache.userUid, userUid), eq(feedHttpCache.feedUrl, feedUrl)));
-  } else {
-    await db.delete(feedHttpCache).where(eq(feedHttpCache.userUid, userUid));
+  try {
+    if (feedUrl) {
+      const hash = computeFeedUrlHash(feedUrl);
+      await db
+        .delete(feedHttpCache)
+        .where(and(eq(feedHttpCache.userUid, userUid), eq(feedHttpCache.feedUrlHash, hash)));
+    } else {
+      await db.delete(feedHttpCache).where(eq(feedHttpCache.userUid, userUid));
+    }
+  } catch (err) {
+    console.warn('[feedHttpCache] Non-fatal clear cache error:', (err as Error).message);
   }
 }
 

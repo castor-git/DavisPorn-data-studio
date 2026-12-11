@@ -22,8 +22,9 @@ import {
 } from '../shared/preImportFilters.ts';
 import {normalizeMinQuality, type MinQualityOption} from '../shared/qualityFilter.ts';
 import {isValidScheduleJobType, type ScheduleJobType} from '../shared/schedules.ts';
+import {sanitizeXhamsterExportUrl} from '../shared/xhamsterFeeds.ts';
 import {XVIDEOS_FEED_PRESETS} from '../shared/xvideosFeeds.ts';
-import {isTransientDbDisconnect} from '../src/db/index.ts';
+import {isPrimaryPgConfigured, isTransientDbDisconnect} from '../src/db/index.ts';
 import {
   backfillMissingVideoChecksums,
   getSavedListById,
@@ -33,6 +34,7 @@ import {
   listDueSyncSchedules,
   type MappingRule,
   markSyncScheduleRun,
+  updateSyncScheduleRuntime,
 } from '../src/db/studioRepo.ts';
 import {dispatchAlertNotification} from './alertNotifier.ts';
 import {
@@ -103,7 +105,7 @@ export type ResolvedScheduledSyncPlan =
         order: string;
         page: number;
       };
-      maxPages: number;
+      maxPages: number | null;
       mappingRules: MappingRule[];
       minQuality?: MinQualityOption;
       minDurationMin?: number | null;
@@ -237,8 +239,8 @@ async function validateAndNormalizeScheduleConfigInner(
 
     const kvsAction = cfg.kvs_action === 'get_deleted' ? 'get_deleted' : 'videos';
     const days = parseKvsDays(cfg.days, kvsAction === 'get_deleted' ? '7' : '1');
-    const maxPages = parseOptionalPositiveInt(cfg.max_pages, 50, 'Maksymalna liczba stron') ?? 1;
-    const maxRecords = parseOptionalPositiveInt(cfg.max_records, 1_000_000, 'Limit rekordów');
+    const maxPages = parseOptionalPositiveInt(cfg.max_pages, 10_000, 'Maksymalna liczba stron');
+    const maxRecords = parseOptionalPositiveInt(cfg.max_records, 10_000_000, 'Limit rekordów');
     const templateId = parseOptionalPositiveInt(cfg.template_id, 1_000_000_000, 'Szablon mapowania');
     const categories = typeof cfg.categories === 'string' ? cfg.categories.trim().slice(0, 300) : '';
 
@@ -264,7 +266,7 @@ async function validateAndNormalizeScheduleConfigInner(
     if (!preset) {
       throw new Error(`Nieznany preset XVideos DB: '${presetId}'.`);
     }
-    const maxRecords = parseOptionalPositiveInt(cfg.max_records, 1_000_000, 'Limit rekordów');
+    const maxRecords = parseOptionalPositiveInt(cfg.max_records, 10_000_000, 'Limit rekordów');
     const templateId = parseOptionalPositiveInt(cfg.template_id, 1_000_000_000, 'Szablon mapowania');
 
     return {
@@ -284,7 +286,7 @@ async function validateAndNormalizeScheduleConfigInner(
     if (!preset) {
       throw new Error(`Nieznany preset Pornhub Webmasters: '${presetId}'.`);
     }
-    const maxRecords = parseOptionalPositiveInt(cfg.max_records, 1_000_000, 'Limit rekordów');
+    const maxRecords = parseOptionalPositiveInt(cfg.max_records, 10_000_000, 'Limit rekordów');
     const templateId = parseOptionalPositiveInt(cfg.template_id, 1_000_000_000, 'Szablon mapowania');
 
     return {
@@ -306,7 +308,7 @@ async function validateAndNormalizeScheduleConfigInner(
     }
     const format = version === 'v1' && cfg.format === 'xml' ? 'xml' : 'json';
     const clientIp = String(cfg.client_ip || '').trim().slice(0, 64) || 'request_ip';
-    const limit = parseOptionalPositiveInt(cfg.limit, 500, 'Limit pokoi Chaturbate') ?? 100;
+    const limit = parseOptionalPositiveInt(cfg.limit, 500, 'Limit pokoi Chaturbate') ?? 500;
     let offset = 0;
     if (cfg.offset !== undefined && cfg.offset !== null && cfg.offset !== '') {
       const offNum = Number(cfg.offset);
@@ -334,7 +336,7 @@ async function validateAndNormalizeScheduleConfigInner(
       throw new Error(`Nieprawidłowy region Chaturbate: '${region}'.`);
     }
     const tag = typeof cfg.tag === 'string' ? cfg.tag.trim().slice(0, 200) : '';
-    const maxRecords = parseOptionalPositiveInt(cfg.max_records, 1_000_000, 'Limit rekordów');
+    const maxRecords = parseOptionalPositiveInt(cfg.max_records, 10_000_000, 'Limit rekordów');
     const templateId = parseOptionalPositiveInt(cfg.template_id, 1_000_000_000, 'Szablon mapowania');
 
     return {
@@ -395,7 +397,7 @@ async function validateAndNormalizeScheduleConfigInner(
     const tags = typeof cfg.tags === 'string' ? cfg.tags.trim().slice(0, 400) : '';
 
     const apiFormat = cfg.api_format === 'xml' || cfg.api_format === 'yaml' ? cfg.api_format : 'json';
-    let apiLimit = 100;
+    let apiLimit = mode === 'api_v2' ? 0 : 1000;
     if (mode === 'api_v2') {
       if (cfg.api_limit !== undefined && cfg.api_limit !== null && cfg.api_limit !== '') {
         const limNum = Number(cfg.api_limit);
@@ -405,7 +407,7 @@ async function validateAndNormalizeScheduleConfigInner(
         apiLimit = limNum;
       }
     } else {
-      apiLimit = parseOptionalPositiveInt(cfg.api_limit, 1000, 'Limit pokoi BongaCams') ?? 100;
+      apiLimit = parseOptionalPositiveInt(cfg.api_limit, 1000, 'Limit pokoi BongaCams') ?? 1000;
     }
 
     let offset = 0;
@@ -423,7 +425,7 @@ async function validateAndNormalizeScheduleConfigInner(
     const videoSizeRaw = String(cfg.video_size || 'original').trim().toLowerCase();
     const videoSize = allowedVideoSizes.has(videoSizeRaw) ? videoSizeRaw : 'original';
     const videoCategory = String(cfg.video_category || 'all_female').trim().slice(0, 80) || 'all_female';
-    const maxRecords = parseOptionalPositiveInt(cfg.max_records, 1_000_000, 'Limit rekordów');
+    const maxRecords = parseOptionalPositiveInt(cfg.max_records, 10_000_000, 'Limit rekordów');
     const templateId = parseOptionalPositiveInt(cfg.template_id, 1_000_000_000, 'Szablon mapowania');
     const normalizeLang =
       mode !== 'video_export' && (cfg.normalize_bongacams_lang === 'pl' || cfg.normalize_bongacams_lang === 'en')
@@ -459,7 +461,10 @@ async function validateAndNormalizeScheduleConfigInner(
   }
 
   if (jobType === 'feed_custom_url') {
-    const rawUrl = String(cfg.url || '').trim();
+    const rawInputUrl = String(cfg.url || '').trim();
+    const rawUrl = rawInputUrl.toLowerCase().includes('xhamster')
+      ? sanitizeXhamsterExportUrl(rawInputUrl)
+      : rawInputUrl;
     const parsedUrl = await validateExternalFeedUrl(rawUrl);
     const feedType = String(cfg.feed_type || 'auto').trim().toLowerCase();
     if (!ALLOWED_CUSTOM_FEED_TYPES.has(feedType)) {
@@ -469,7 +474,7 @@ async function validateAndNormalizeScheduleConfigInner(
     if (!ALLOWED_COMPRESSIONS.has(compression)) {
       throw new Error(`Nieobsługiwana kompresja: '${compression}'.`);
     }
-    const maxRecords = parseOptionalPositiveInt(cfg.max_records, 1_000_000, 'Limit rekordów');
+    const maxRecords = parseOptionalPositiveInt(cfg.max_records, 10_000_000, 'Limit rekordów');
     const templateId = parseOptionalPositiveInt(cfg.template_id, 1_000_000_000, 'Szablon mapowania');
 
     return {
@@ -480,6 +485,9 @@ async function validateAndNormalizeScheduleConfigInner(
       dedup_mode: cfg.dedup_mode === 'skip' ? 'skip' : 'upsert',
       removal_action: cfg.removal_action === 'delete' ? 'delete' : 'mark_removed',
       max_records: maxRecords,
+      ...(typeof cfg.site_domain === 'string' && cfg.site_domain.trim()
+        ? {site_domain: cfg.site_domain.trim()}
+        : {}),
       template_id: templateId,
       ...(feedType !== 'removals' && postImportEnrich ? {post_import_enrich: postImportEnrich} : {}),
     };
@@ -498,8 +506,8 @@ async function validateAndNormalizeScheduleConfigInner(
 
   // api_search
   const query = String(cfg.query || 'all').trim().slice(0, 200) || 'all';
-  const perPage = parseOptionalPositiveInt(cfg.per_page, 100, 'Wyników na stronę') ?? 50;
-  const maxPages = parseOptionalPositiveInt(cfg.max_pages, 20, 'Maksymalna liczba stron') ?? 2;
+  const perPage = parseOptionalPositiveInt(cfg.per_page, 1000, 'Wyników na stronę') ?? 100;
+  const maxPages = parseOptionalPositiveInt(cfg.max_pages, 10_000, 'Maksymalna liczba stron');
   const order = ALLOWED_API_ORDERS.has(String(cfg.order || 'latest')) ? String(cfg.order) : 'latest';
   return {
     query,
@@ -604,7 +612,9 @@ function resolveScheduledFeedJobParamsInner(
       : pickTemplateMapping(templates, cfg.template_id, 'feed:kvs_csv', 'feed:csv');
     const maxPages = isDeleted
       ? 1
-      : Math.max(1, Math.min(50, Number(cfg.max_pages || 1)));
+      : typeof cfg.max_pages === 'number' && Number.isFinite(cfg.max_pages) && cfg.max_pages > 0
+        ? Math.min(10_000, Math.floor(cfg.max_pages))
+        : null;
 
     const jobs: ScheduledFeedJobSpec[] = targetDomains.map((domain) => ({
       url: buildKvsFeedUrl({
@@ -674,13 +684,15 @@ function resolveScheduledFeedJobParamsInner(
     const expectedEndpoint =
       preset.feed_type === 'rss'
         ? 'feed:rss'
-        : preset.feed_type === 'pornhub_api' || preset.feed_type === 'pornhub_db_stars'
-          ? 'feed:pornhub_api'
-          : 'feed:pornhub_csv';
+        : preset.category === 'stars' || preset.feed_type === 'pornhub_db_stars'
+          ? 'feed:pornhub_stars'
+          : preset.feed_type === 'pornhub_api'
+            ? 'feed:pornhub_api'
+            : 'feed:pornhub_csv';
     const mappingRules = isRemoval
       ? []
-      : pickTemplateMapping(templates, cfg.template_id, expectedEndpoint, 'feed:pornhub_csv');
-    const maxPages = parseOptionalPositiveInt(cfg.max_pages, 500, 'Limit stron') ?? 1;
+      : pickTemplateMapping(templates, cfg.template_id, expectedEndpoint, 'feed:pornhub_api');
+    const maxPages = parseOptionalPositiveInt(cfg.max_pages, 10_000, 'Limit stron');
 
     return {
       kind: 'feed',
@@ -714,7 +726,7 @@ function resolveScheduledFeedJobParamsInner(
       wm,
       format: cfg.format === 'xml' ? 'xml' : 'json',
       client_ip: typeof cfg.client_ip === 'string' ? cfg.client_ip : 'request_ip',
-      limit: typeof cfg.limit === 'number' ? cfg.limit : 100,
+      limit: typeof cfg.limit === 'number' ? cfg.limit : 500,
       offset: typeof cfg.offset === 'number' ? cfg.offset : 0,
       gender: typeof cfg.gender === 'string' ? cfg.gender : '',
       region: typeof cfg.region === 'string' ? cfg.region : '',
@@ -734,7 +746,7 @@ function resolveScheduledFeedJobParamsInner(
           siteDomain: 'chaturbate.com',
           csvColumns: null,
           idPrefixMode,
-          maxPages: 1,
+          maxPages: parseOptionalPositiveInt(cfg.max_pages, 1000, 'Limit stron'),
           maxRecords,
           mode: 'database',
           dedupMode,
@@ -762,7 +774,7 @@ function resolveScheduledFeedJobParamsInner(
       tags: typeof cfg.tags === 'string' ? cfg.tags : '',
       offset: typeof cfg.offset === 'number' ? cfg.offset : 0,
       apiFormat: cfg.api_format === 'xml' || cfg.api_format === 'yaml' ? cfg.api_format : 'json',
-      apiLimit: typeof cfg.api_limit === 'number' ? cfg.api_limit : 100,
+      apiLimit: typeof cfg.api_limit === 'number' ? cfg.api_limit : mode === 'api_v2' ? 0 : 1000,
       videoFormat: cfg.video_format === 'xml' || cfg.video_format === 'rss' ? cfg.video_format : 'csv',
       videoAmount: typeof cfg.video_amount === 'number' ? cfg.video_amount : 1000,
       videoSize: typeof cfg.video_size === 'string' ? cfg.video_size : 'original',
@@ -799,17 +811,26 @@ function resolveScheduledFeedJobParamsInner(
   }
 
   if (jobType === 'feed_custom_url') {
-    const rawUrl = String(cfg.url || '').trim();
+    const rawInputUrl = String(cfg.url || '').trim();
+    const isXhamsterUrl = rawInputUrl.toLowerCase().includes('xhamster');
+    const rawUrl = isXhamsterUrl ? sanitizeXhamsterExportUrl(rawInputUrl) : rawInputUrl;
     if (!rawUrl) {
       throw new Error('Brak adresu URL feedu w konfiguracji harmonogramu.');
     }
     const requestedType = String(cfg.feed_type || 'auto').trim().toLowerCase();
     const resolvedType = detectFeedType(rawUrl, requestedType);
     const isRemoval = resolvedType === 'removals';
-    const expectedEndpoint = `feed:${resolvedType === 'kvs_json' ? 'kvs_csv' : resolvedType}`;
+    const expectedEndpoint = isXhamsterUrl
+      ? 'feed:xhamster_export'
+      : `feed:${resolvedType === 'kvs_json' ? 'kvs_csv' : resolvedType}`;
     const mappingRules = isRemoval
       ? []
-      : pickTemplateMapping(templates, cfg.template_id, expectedEndpoint, 'feed:csv');
+      : pickTemplateMapping(
+          templates,
+          cfg.template_id,
+          expectedEndpoint,
+          isXhamsterUrl ? 'feed:vod_partner' : 'feed:csv',
+        );
 
     return {
       kind: 'feed',
@@ -818,7 +839,12 @@ function resolveScheduledFeedJobParamsInner(
           url: rawUrl,
           feedType: requestedType,
           compression: String(cfg.compression || 'auto').trim().toLowerCase(),
-          siteDomain: null,
+          siteDomain:
+            typeof cfg.site_domain === 'string' && cfg.site_domain.trim()
+              ? cfg.site_domain.trim()
+              : isXhamsterUrl
+                ? 'xhamster.com'
+                : null,
           csvColumns: null,
           idPrefixMode,
           maxPages: 1,
@@ -860,20 +886,28 @@ function resolveScheduledFeedJobParamsInner(
   }
 
   // api_search
+  const resolvedApiMaxPages =
+    typeof cfg.max_pages === 'number' && Number.isFinite(cfg.max_pages) && cfg.max_pages > 0
+      ? Math.min(10_000, Math.floor(cfg.max_pages))
+      : null;
   return {
     kind: 'api_search',
     params: {
       query: String(cfg.query || 'all'),
-      per_page: Math.max(1, Math.min(100, Number(cfg.per_page || 50))),
+      per_page: Math.max(1, Math.min(1000, Number(cfg.per_page || 100))),
       order: String(cfg.order || 'latest'),
       page: 1,
     },
-    maxPages: Math.max(1, Math.min(20, Number(cfg.max_pages || 2))),
+    maxPages: resolvedApiMaxPages,
     mappingRules: pickTemplateMapping(templates, cfg.template_id, '/video/search/'),
   };
 }
 
-export async function retryLoggedJob(userUid: string, jobId: string): Promise<JobState> {
+export async function retryLoggedJob(
+  userUid: string,
+  jobId: string,
+  options?: {resume?: boolean},
+): Promise<JobState> {
   const log = await getUserImportLog(userUid, jobId);
   if (!log) {
     throw new Error('Nie znaleziono zadania w dzienniku historii.');
@@ -897,6 +931,26 @@ export async function retryLoggedJob(userUid: string, jobId: string): Promise<Jo
       mappingRules = [];
     }
   }
+
+  // Checkpointing: wznawianie od ostatniej przetworzonej strony zamiast liczenia od zera
+  const canResume = Boolean(
+    log.pagesProcessed > 0 &&
+      (log.status === 'cancelled' ||
+        log.status === 'failed' ||
+        (log.totalPagesReported && log.pagesProcessed < log.totalPagesReported)),
+  );
+  const shouldResume = Boolean(options?.resume && canResume);
+  const resumeFromPage = shouldResume ? log.pagesProcessed + 1 : undefined;
+  const resumeFromOffset = shouldResume ? log.fetchedCount : undefined;
+  const initialState = shouldResume
+    ? {
+        pages_processed: log.pagesProcessed,
+        fetched_count: log.fetchedCount,
+        inserted_count: log.insertedCount,
+        updated_count: log.updatedCount,
+        skipped_count: log.skippedCount,
+      }
+    : undefined;
 
   if (log.endpoint === 'bulk:enrich') {
     return enqueueColumnEnrichment(userUid, params as unknown as ColumnEnrichConfig);
@@ -941,6 +995,9 @@ export async function retryLoggedJob(userUid: string, jobId: string): Promise<Jo
       preImportFilters: (params.pre_import_filters as PreImportFilterConfig | undefined) ?? undefined,
       aiAutoTag: Boolean(params.ai_auto_tag),
       externalProxyUrl: (params.external_proxy_url as string | null) ?? null,
+      resumeFromPage,
+      resumeFromOffset,
+      initialState,
     });
   }
   if (ALLOWED_API_ENDPOINTS.has(log.endpoint)) {
@@ -959,6 +1016,8 @@ export async function retryLoggedJob(userUid: string, jobId: string): Promise<Jo
       preImportFilters: (params.pre_import_filters as PreImportFilterConfig | undefined) ?? undefined,
       aiAutoTag: Boolean(params.ai_auto_tag),
       externalProxyUrl: (params.external_proxy_url as string | null) ?? null,
+      resumeFromPage,
+      initialState,
     });
   }
 
@@ -1034,72 +1093,98 @@ export async function executeScheduledSync(schedule: {
   const cfg = JSON.parse(schedule.configJson || '{}') as Record<string, unknown>;
   const nowIso = new Date().toISOString();
   const nextIso = new Date(Date.now() + Math.max(1, schedule.intervalHours) * 3600_000).toISOString();
-  await markSyncScheduleRun(schedule.id, nowIso, nextIso);
+  await markSyncScheduleRun(schedule.id, nowIso, nextIso, {
+    last_status: 'running',
+    last_error: null,
+    last_job_ids: [],
+    last_summary: 'Uruchamianie zadania w tle…',
+  });
 
-  const templates = await getUserTemplates(schedule.userUid);
-  let discoveredRemovalUrl: string | null = null;
-  if (schedule.jobType === 'feed_removals' && !(typeof cfg.url === 'string' && cfg.url.trim())) {
-    const feeds = await discoverEpornerFeeds();
-    discoveredRemovalUrl = feeds.find((f) => f.feed_type === 'removals')?.url || null;
-  }
-
-  const plan = resolveScheduledFeedJobParams(schedule.jobType, cfg, templates, {discoveredRemovalUrl});
-  const onSuccess = buildPostImportEnrichHook(schedule.userUid, cfg);
-
-  if (plan.kind === 'api_search') {
-    const job = await startApiImportJob(schedule.userUid, {
-      endpoint: '/video/search/',
-      params: plan.params,
-      extraParams: {},
-      mappingRules: plan.mappingRules,
-      mode: 'database',
-      dedupMode: 'upsert',
-      maxPages: plan.maxPages,
-      maxRecords: null,
-      minQuality: plan.minQuality,
-      minDurationMin: plan.minDurationMin,
-      maxDurationMin: plan.maxDurationMin,
-      preImportFilters: plan.preImportFilters,
-      aiAutoTag: plan.aiAutoTag,
-      onSuccess,
-    });
-    return [job];
-  }
-
-  const startedJobs: JobState[] = [];
-  const useDeltaSync = Boolean(cfg.delta_sync);
-  for (let i = 0; i < plan.jobs.length; i++) {
-    const jobSpec = plan.jobs[i];
-    if (jobSpec.url) {
-      await validateExternalFeedUrl(jobSpec.url);
+  try {
+    const templates = await getUserTemplates(schedule.userUid);
+    let discoveredRemovalUrl: string | null = null;
+    if (schedule.jobType === 'feed_removals' && !(typeof cfg.url === 'string' && cfg.url.trim())) {
+      const feeds = await discoverEpornerFeeds();
+      discoveredRemovalUrl = feeds.find((f) => f.feed_type === 'removals')?.url || null;
     }
-    const isLast = i === plan.jobs.length - 1;
-    const job = await startFeedImportJob(schedule.userUid, {
-      url: jobSpec.url,
-      feedType: jobSpec.feedType,
-      compression: jobSpec.compression,
-      siteDomain: jobSpec.siteDomain,
-      csvColumns: jobSpec.csvColumns,
-      idPrefixMode: jobSpec.idPrefixMode,
-      maxPages: jobSpec.maxPages,
-      maxRecords: jobSpec.maxRecords,
-      mappingRules: jobSpec.mappingRules,
-      mode: jobSpec.mode,
-      dedupMode: jobSpec.dedupMode,
-      removalAction: jobSpec.removalAction,
-      syncOfflineStatus: jobSpec.syncOfflineStatus,
-      normalizeBongacamsLang: jobSpec.normalizeBongacamsLang,
-      minQuality: jobSpec.minQuality,
-      minDurationMin: jobSpec.minDurationMin,
-      maxDurationMin: jobSpec.maxDurationMin,
-      preImportFilters: jobSpec.preImportFilters,
-      aiAutoTag: jobSpec.aiAutoTag,
-      deltaSync: useDeltaSync,
-      onSuccess: isLast && jobSpec.mode === 'database' ? onSuccess : undefined,
+
+    const plan = resolveScheduledFeedJobParams(schedule.jobType, cfg, templates, {discoveredRemovalUrl});
+    const onSuccess = buildPostImportEnrichHook(schedule.userUid, cfg);
+
+    if (plan.kind === 'api_search') {
+      const job = await startApiImportJob(schedule.userUid, {
+        endpoint: '/video/search/',
+        params: plan.params,
+        extraParams: {},
+        mappingRules: plan.mappingRules,
+        mode: 'database',
+        dedupMode: 'upsert',
+        maxPages: plan.maxPages,
+        maxRecords: null,
+        minQuality: plan.minQuality,
+        minDurationMin: plan.minDurationMin,
+        maxDurationMin: plan.maxDurationMin,
+        preImportFilters: plan.preImportFilters,
+        aiAutoTag: plan.aiAutoTag,
+        onSuccess,
+      });
+      await updateSyncScheduleRuntime(schedule.id, {
+        last_status: job.status === 'failed' ? 'failed' : 'running',
+        last_error: job.error_message || null,
+        last_job_ids: [job.job_id],
+        last_summary: 'Zadanie API dodane do kolejki.',
+      });
+      return [job];
+    }
+
+    const startedJobs: JobState[] = [];
+    const useDeltaSync = Boolean(cfg.delta_sync);
+    for (let i = 0; i < plan.jobs.length; i++) {
+      const jobSpec = plan.jobs[i];
+      if (jobSpec.url) {
+        await validateExternalFeedUrl(jobSpec.url);
+      }
+      const isLast = i === plan.jobs.length - 1;
+      const job = await startFeedImportJob(schedule.userUid, {
+        url: jobSpec.url,
+        feedType: jobSpec.feedType,
+        compression: jobSpec.compression,
+        siteDomain: jobSpec.siteDomain,
+        csvColumns: jobSpec.csvColumns,
+        idPrefixMode: jobSpec.idPrefixMode,
+        maxPages: jobSpec.maxPages,
+        maxRecords: jobSpec.maxRecords,
+        mappingRules: jobSpec.mappingRules,
+        mode: jobSpec.mode,
+        dedupMode: jobSpec.dedupMode,
+        removalAction: jobSpec.removalAction,
+        syncOfflineStatus: jobSpec.syncOfflineStatus,
+        normalizeBongacamsLang: jobSpec.normalizeBongacamsLang,
+        minQuality: jobSpec.minQuality,
+        minDurationMin: jobSpec.minDurationMin,
+        maxDurationMin: jobSpec.maxDurationMin,
+        preImportFilters: jobSpec.preImportFilters,
+        aiAutoTag: jobSpec.aiAutoTag,
+        deltaSync: useDeltaSync,
+        onSuccess: isLast && jobSpec.mode === 'database' ? onSuccess : undefined,
+      });
+      startedJobs.push(job);
+    }
+    await updateSyncScheduleRuntime(schedule.id, {
+      last_status: startedJobs.some((j) => j.status === 'failed') ? 'failed' : 'running',
+      last_error: null,
+      last_job_ids: startedJobs.map((j) => j.job_id),
+      last_summary: `Uruchomiono ${startedJobs.length} ${startedJobs.length === 1 ? 'zadanie' : 'zadań'} w tle.`,
     });
-    startedJobs.push(job);
+    return startedJobs;
+  } catch (err) {
+    await updateSyncScheduleRuntime(schedule.id, {
+      last_status: 'failed',
+      last_error: (err as Error)?.message || 'Nieznany błąd podczas uruchamiania harmonogramu.',
+      last_summary: 'Błąd uruchomienia harmonogramu.',
+    }).catch(() => {});
+    throw err;
   }
-  return startedJobs;
 }
 
 export async function runScheduleNow(userUid: string, scheduleId: number): Promise<JobState[]> {
@@ -1118,13 +1203,18 @@ export function startBackgroundMaintenance(): void {
 
   // Cleanup old exports at startup and every 6 hours
   cleanupOldExports(7);
-  void backfillMissingVideoChecksums(300);
+  if (isPrimaryPgConfigured()) {
+    void backfillMissingVideoChecksums(300);
+  }
   setInterval(() => {
     cleanupOldExports(7);
   }, 6 * 3600_000).unref();
 
   // Check due sync schedules every 60 seconds
   setInterval(async () => {
+    if (!isPrimaryPgConfigured()) {
+      return;
+    }
     try {
       const due = await listDueSyncSchedules(new Date().toISOString());
       for (const item of due) {

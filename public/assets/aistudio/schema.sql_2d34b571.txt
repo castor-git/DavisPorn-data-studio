@@ -1,0 +1,697 @@
+-- Bootstrap for an empty PostgreSQL 16+ database namespace; not an incremental migration.
+-- Import workers own updated_at, observation ordering, tombstone checks and field selection.
+BEGIN;
+
+CREATE SCHEMA davisporn;
+REVOKE ALL ON SCHEMA davisporn FROM PUBLIC;
+
+CREATE TABLE davisporn.providers (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    code TEXT NOT NULL UNIQUE CHECK (code ~ '^[a-z0-9][a-z0-9_-]{0,63}$'),
+    name TEXT NOT NULL CHECK (btrim(name) <> ''),
+    base_url TEXT NOT NULL CHECK (base_url ~ '^https://[^/[:space:]]+'),
+    enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK (updated_at >= created_at)
+);
+
+CREATE TABLE davisporn.source_endpoints (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    provider_id BIGINT NOT NULL REFERENCES davisporn.providers(id),
+    code TEXT NOT NULL CHECK (code ~ '^[a-z0-9][a-z0-9_-]{0,95}$'),
+    entity_type TEXT NOT NULL CHECK (entity_type IN ('video', 'performer', 'live_room', 'term')),
+    operation TEXT NOT NULL CHECK (operation IN ('snapshot', 'delta', 'detail', 'deletions', 'enrichment')),
+    adapter_code TEXT NOT NULL CHECK (btrim(adapter_code) <> ''),
+    endpoint_url TEXT NOT NULL CHECK (endpoint_url ~ '^https://[^/[:space:]]+'),
+    mapping_version TEXT NOT NULL CHECK (btrim(mapping_version) <> ''),
+    credentials_ref TEXT,
+    config JSONB NOT NULL DEFAULT '{}'::JSONB CHECK (jsonb_typeof(config) = 'object'),
+    contract_status TEXT NOT NULL DEFAULT 'unverified' CHECK (contract_status IN ('unverified', 'verified', 'deprecated')),
+    enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    last_verified_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (provider_id, code),
+    UNIQUE (id, provider_id, entity_type),
+    CHECK (NOT enabled OR contract_status = 'verified'),
+    CHECK (contract_status <> 'verified' OR last_verified_at IS NOT NULL),
+    CHECK (updated_at >= created_at)
+);
+
+CREATE TABLE davisporn.import_runs (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    provider_id BIGINT NOT NULL REFERENCES davisporn.providers(id),
+    endpoint_id BIGINT NOT NULL,
+    entity_type TEXT NOT NULL,
+    mapping_version TEXT NOT NULL CHECK (btrim(mapping_version) <> ''),
+    parser_version TEXT NOT NULL CHECK (btrim(parser_version) <> ''),
+    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'succeeded', 'partial', 'failed', 'cancelled')),
+    is_complete BOOLEAN NOT NULL DEFAULT FALSE,
+    artifact_uri TEXT,
+    artifact_sha256 TEXT CHECK (artifact_sha256 ~ '^[0-9a-f]{64}$'),
+    cursor_state JSONB NOT NULL DEFAULT '{}'::JSONB CHECK (jsonb_typeof(cursor_state) = 'object'),
+    rows_read BIGINT NOT NULL DEFAULT 0 CHECK (rows_read >= 0),
+    rows_inserted BIGINT NOT NULL DEFAULT 0 CHECK (rows_inserted >= 0),
+    rows_updated BIGINT NOT NULL DEFAULT 0 CHECK (rows_updated >= 0),
+    rows_skipped BIGINT NOT NULL DEFAULT 0 CHECK (rows_skipped >= 0),
+    rows_rejected BIGINT NOT NULL DEFAULT 0 CHECK (rows_rejected >= 0),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    next_attempt_at TIMESTAMPTZ,
+    error_code TEXT,
+    error_message TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    started_at TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ,
+    UNIQUE (id, provider_id),
+    FOREIGN KEY (endpoint_id, provider_id, entity_type)
+        REFERENCES davisporn.source_endpoints(id, provider_id, entity_type),
+    CHECK ((status = 'queued' AND started_at IS NULL AND finished_at IS NULL)
+        OR (status = 'running' AND started_at IS NOT NULL AND finished_at IS NULL)
+        OR (status IN ('succeeded', 'partial', 'failed', 'cancelled') AND finished_at IS NOT NULL)),
+    CHECK (finished_at IS NULL OR started_at IS NULL OR finished_at >= started_at),
+    CHECK (NOT is_complete OR status = 'succeeded'),
+    CHECK (artifact_sha256 IS NULL OR artifact_uri IS NOT NULL)
+);
+CREATE INDEX import_runs_endpoint_idx ON davisporn.import_runs(endpoint_id, provider_id, entity_type);
+CREATE INDEX import_runs_provider_idx ON davisporn.import_runs(provider_id, created_at DESC, id);
+CREATE INDEX import_runs_queue_idx ON davisporn.import_runs(status, next_attempt_at, id);
+CREATE UNIQUE INDEX import_runs_provider_lock_idx ON davisporn.import_runs(provider_id, entity_type) WHERE status = 'running';
+
+CREATE TABLE davisporn.staging_records (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    run_id BIGINT NOT NULL,
+    provider_id BIGINT NOT NULL,
+    source_record_ref TEXT NOT NULL CHECK (btrim(source_record_ref) <> '' AND octet_length(source_record_ref) <= 512),
+    entity_type TEXT NOT NULL CHECK (entity_type IN ('video', 'performer', 'live_room', 'term', 'deletion', 'oembed')),
+    external_id TEXT CHECK (btrim(external_id) <> '' AND octet_length(external_id) <= 512),
+    payload JSONB NOT NULL CHECK (jsonb_typeof(payload) = 'object'),
+    raw_text TEXT,
+    payload_sha256 TEXT CHECK (payload_sha256 ~ '^[0-9a-f]{64}$'),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'rejected', 'skipped')),
+    error_code TEXT,
+    observed_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    expires_at TIMESTAMPTZ NOT NULL,
+    UNIQUE (run_id, source_record_ref),
+    UNIQUE (id, run_id, provider_id),
+    FOREIGN KEY (run_id, provider_id) REFERENCES davisporn.import_runs(id, provider_id),
+    CHECK (expires_at > created_at),
+    CHECK (status <> 'rejected' OR error_code IS NOT NULL)
+);
+CREATE INDEX staging_records_run_provider_idx ON davisporn.staging_records(run_id, provider_id);
+CREATE INDEX staging_records_expiry_idx ON davisporn.staging_records(expires_at, id);
+CREATE INDEX staging_records_work_idx ON davisporn.staging_records(run_id, status, id);
+
+CREATE TABLE davisporn.import_rejections (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    run_id BIGINT NOT NULL,
+    provider_id BIGINT NOT NULL,
+    staging_record_id BIGINT,
+    source_record_ref TEXT NOT NULL CHECK (btrim(source_record_ref) <> ''),
+    external_id TEXT,
+    error_code TEXT NOT NULL CHECK (btrim(error_code) <> ''),
+    error_message TEXT NOT NULL CHECK (btrim(error_message) <> ''),
+    raw_snapshot JSONB NOT NULL DEFAULT '{}'::JSONB CHECK (octet_length(raw_snapshot::TEXT) <= 65536),
+    snapshot_truncated BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (run_id, provider_id) REFERENCES davisporn.import_runs(id, provider_id),
+    FOREIGN KEY (staging_record_id, run_id, provider_id)
+        REFERENCES davisporn.staging_records(id, run_id, provider_id) ON DELETE SET NULL (staging_record_id)
+);
+CREATE INDEX import_rejections_run_idx ON davisporn.import_rejections(run_id, provider_id);
+CREATE INDEX import_rejections_staging_idx ON davisporn.import_rejections(staging_record_id, run_id, provider_id);
+
+CREATE TABLE davisporn.videos (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    public_id TEXT NOT NULL UNIQUE CHECK (btrim(public_id) <> '' AND octet_length(public_id) <= 128),
+    title TEXT NOT NULL CHECK (btrim(title) <> ''),
+    description TEXT,
+    duration_seconds INTEGER CHECK (duration_seconds >= 0),
+    publication_status TEXT NOT NULL DEFAULT 'draft' CHECK (publication_status IN ('draft', 'published', 'hidden', 'removed')),
+    primary_source_video_id BIGINT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK (updated_at >= created_at)
+);
+CREATE INDEX videos_listing_idx ON davisporn.videos(publication_status, created_at DESC, id DESC);
+
+CREATE TABLE davisporn.source_videos (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    video_id BIGINT NOT NULL REFERENCES davisporn.videos(id),
+    provider_id BIGINT NOT NULL REFERENCES davisporn.providers(id),
+    external_id TEXT NOT NULL CHECK (external_id = btrim(external_id) AND external_id <> '' AND octet_length(external_id) <= 512),
+    title TEXT,
+    description TEXT,
+    page_url TEXT CHECK (page_url ~ '^https?://[^/[:space:]]+'),
+    embed_url TEXT CHECK (embed_url ~ '^https://[^/[:space:]]+'),
+    embed_html TEXT,
+    embed_width INTEGER CHECK (embed_width > 0),
+    embed_height INTEGER CHECK (embed_height > 0),
+    duration_seconds INTEGER CHECK (duration_seconds >= 0),
+    published_at TIMESTAMPTZ,
+    published_date DATE,
+    published_local_at TIMESTAMP WITHOUT TIME ZONE,
+    published_timezone TEXT,
+    publication_precision TEXT NOT NULL DEFAULT 'unknown' CHECK (publication_precision IN ('unknown', 'date', 'local_datetime', 'instant')),
+    publication_origin TEXT NOT NULL DEFAULT 'unknown' CHECK (publication_origin IN ('unknown', 'reported', 'inferred')),
+    raw_published_value TEXT,
+    quality_label TEXT,
+    max_width INTEGER CHECK (max_width > 0),
+    max_height INTEGER CHECK (max_height > 0),
+    is_hd BOOLEAN,
+    is_vr BOOLEAN,
+    is_premium BOOLEAN,
+    is_userupload BOOLEAN,
+    availability_status TEXT NOT NULL DEFAULT 'unknown' CHECK (availability_status IN ('unknown', 'available', 'unavailable', 'deleted')),
+    availability_raw TEXT,
+    availability_observed_at TIMESTAMPTZ,
+    deleted_at TIMESTAMPTZ,
+    metadata JSONB NOT NULL DEFAULT '{}'::JSONB CHECK (jsonb_typeof(metadata) = 'object'),
+    raw_payload JSONB NOT NULL DEFAULT '{}'::JSONB CHECK (jsonb_typeof(raw_payload) = 'object'),
+    last_import_run_id BIGINT,
+    first_seen_at TIMESTAMPTZ NOT NULL,
+    last_seen_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (provider_id, external_id),
+    UNIQUE (id, provider_id),
+    UNIQUE (id, video_id),
+    FOREIGN KEY (last_import_run_id, provider_id) REFERENCES davisporn.import_runs(id, provider_id),
+    CHECK (last_seen_at >= first_seen_at AND updated_at >= created_at),
+    CHECK ((publication_precision = 'unknown' AND num_nonnulls(published_at, published_date, published_local_at) = 0)
+        OR (publication_precision = 'date' AND published_date IS NOT NULL AND num_nonnulls(published_at, published_date, published_local_at) = 1)
+        OR (publication_precision = 'local_datetime' AND published_local_at IS NOT NULL AND num_nonnulls(published_at, published_date, published_local_at) = 1)
+        OR (publication_precision = 'instant' AND published_at IS NOT NULL AND num_nonnulls(published_at, published_date, published_local_at) = 1)),
+    CHECK (publication_precision = 'unknown' OR publication_origin <> 'unknown'),
+    CHECK ((availability_status = 'deleted') = (deleted_at IS NOT NULL)),
+    CHECK (availability_status = 'unknown' OR availability_observed_at IS NOT NULL)
+);
+CREATE INDEX source_videos_video_idx ON davisporn.source_videos(video_id);
+CREATE INDEX source_videos_import_idx ON davisporn.source_videos(last_import_run_id, provider_id);
+CREATE INDEX source_videos_provider_listing_idx ON davisporn.source_videos(provider_id, availability_status, published_at DESC, id DESC);
+CREATE INDEX source_videos_provider_date_idx ON davisporn.source_videos(provider_id, published_date DESC, id DESC) WHERE published_date IS NOT NULL;
+ALTER TABLE davisporn.videos ADD CONSTRAINT videos_primary_source_fk
+    FOREIGN KEY (primary_source_video_id, id) REFERENCES davisporn.source_videos(id, video_id) DEFERRABLE INITIALLY DEFERRED;
+CREATE INDEX videos_primary_source_idx ON davisporn.videos(primary_source_video_id, id);
+
+CREATE TABLE davisporn.source_video_identifiers (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    source_video_id BIGINT NOT NULL,
+    provider_id BIGINT NOT NULL,
+    identifier_kind TEXT NOT NULL CHECK (identifier_kind IN ('raw_id', 'prefixed_id', 'numeric_id', 'page_url_hash', 'legacy_id')),
+    identifier_value TEXT NOT NULL CHECK (btrim(identifier_value) <> '' AND octet_length(identifier_value) <= 512),
+    confidence NUMERIC(4,3) NOT NULL CHECK (confidence BETWEEN 0 AND 1),
+    is_verified BOOLEAN NOT NULL DEFAULT FALSE,
+    last_import_run_id BIGINT,
+    observed_at TIMESTAMPTZ NOT NULL,
+    metadata JSONB NOT NULL DEFAULT '{}'::JSONB CHECK (jsonb_typeof(metadata) = 'object'),
+    UNIQUE (source_video_id, identifier_kind, identifier_value),
+    FOREIGN KEY (source_video_id, provider_id) REFERENCES davisporn.source_videos(id, provider_id),
+    FOREIGN KEY (last_import_run_id, provider_id) REFERENCES davisporn.import_runs(id, provider_id),
+    CHECK (NOT is_verified OR confidence = 1)
+);
+CREATE UNIQUE INDEX source_video_identifiers_verified_uq ON davisporn.source_video_identifiers(provider_id, identifier_kind, identifier_value) WHERE is_verified;
+CREATE INDEX source_video_identifiers_lookup_idx ON davisporn.source_video_identifiers(provider_id, identifier_kind, identifier_value);
+CREATE INDEX source_video_identifiers_owner_idx ON davisporn.source_video_identifiers(source_video_id, provider_id);
+CREATE INDEX source_video_identifiers_import_idx ON davisporn.source_video_identifiers(last_import_run_id, provider_id);
+
+CREATE TABLE davisporn.source_video_stats (
+    source_video_id BIGINT PRIMARY KEY,
+    provider_id BIGINT NOT NULL,
+    view_count BIGINT CHECK (view_count >= 0),
+    like_count BIGINT CHECK (like_count >= 0),
+    dislike_count BIGINT CHECK (dislike_count >= 0),
+    rating_raw NUMERIC CHECK (rating_raw BETWEEN 0 AND 1000000000),
+    rating_scale TEXT CHECK (btrim(rating_scale) <> ''),
+    rating_normalized NUMERIC(5,2) CHECK (rating_normalized BETWEEN 0 AND 100),
+    rating_count BIGINT CHECK (rating_count >= 0),
+    last_import_run_id BIGINT,
+    observed_at TIMESTAMPTZ NOT NULL,
+    FOREIGN KEY (source_video_id, provider_id) REFERENCES davisporn.source_videos(id, provider_id),
+    FOREIGN KEY (last_import_run_id, provider_id) REFERENCES davisporn.import_runs(id, provider_id),
+    CHECK (rating_normalized IS NULL OR (rating_raw IS NOT NULL AND rating_scale IS NOT NULL AND rating_scale <> 'unknown'))
+);
+CREATE INDEX source_video_stats_import_idx ON davisporn.source_video_stats(last_import_run_id, provider_id);
+CREATE INDEX source_video_stats_owner_idx ON davisporn.source_video_stats(source_video_id, provider_id);
+CREATE INDEX source_video_stats_views_idx ON davisporn.source_video_stats(provider_id, view_count DESC NULLS LAST, source_video_id);
+
+CREATE TABLE davisporn.performers (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE CHECK (btrim(slug) <> '' AND octet_length(slug) <= 512),
+    display_name TEXT NOT NULL CHECK (btrim(display_name) <> ''),
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'review', 'published', 'hidden', 'removed')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK (updated_at >= created_at)
+);
+
+CREATE TABLE davisporn.performer_profiles (
+    performer_id BIGINT PRIMARY KEY REFERENCES davisporn.performers(id),
+    canonical_url TEXT CHECK (canonical_url ~ '^https://[^/[:space:]]+'),
+    bio TEXT,
+    aliases JSONB NOT NULL DEFAULT '[]'::JSONB CHECK (jsonb_typeof(aliases) = 'array'),
+    facts JSONB NOT NULL DEFAULT '{}'::JSONB CHECK (jsonb_typeof(facts) = 'object'),
+    social_links JSONB NOT NULL DEFAULT '{}'::JSONB CHECK (jsonb_typeof(social_links) = 'object'),
+    quality_score NUMERIC(4,3) CHECK (quality_score BETWEEN 0 AND 1),
+    profile_version INTEGER NOT NULL DEFAULT 1 CHECK (profile_version >= 1),
+    content_hash TEXT,
+    last_verified_at TIMESTAMPTZ,
+    published_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK (updated_at >= created_at)
+);
+
+CREATE TABLE davisporn.source_performers (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    provider_id BIGINT NOT NULL REFERENCES davisporn.providers(id),
+    performer_id BIGINT REFERENCES davisporn.performers(id),
+    external_id TEXT NOT NULL CHECK (external_id = btrim(external_id) AND external_id <> '' AND octet_length(external_id) <= 512),
+    identity_kind TEXT NOT NULL DEFAULT 'external_id' CHECK (identity_kind IN ('external_id', 'username', 'profile_url')),
+    username TEXT,
+    display_name TEXT NOT NULL CHECK (btrim(display_name) <> ''),
+    profile_url TEXT CHECK (profile_url ~ '^https?://[^/[:space:]]+'),
+    gender_raw TEXT,
+    birth_date DATE,
+    birth_date_raw TEXT,
+    country_code TEXT CHECK (country_code ~ '^[A-Z]{2}$'),
+    location_text TEXT,
+    languages TEXT[],
+    reported_video_count BIGINT CHECK (reported_video_count >= 0),
+    follower_count BIGINT CHECK (follower_count >= 0),
+    availability_status TEXT NOT NULL DEFAULT 'unknown' CHECK (availability_status IN ('unknown', 'active', 'inactive', 'deleted')),
+    availability_raw TEXT,
+    metadata JSONB NOT NULL DEFAULT '{}'::JSONB CHECK (jsonb_typeof(metadata) = 'object'),
+    raw_payload JSONB NOT NULL DEFAULT '{}'::JSONB CHECK (jsonb_typeof(raw_payload) = 'object'),
+    last_import_run_id BIGINT,
+    first_seen_at TIMESTAMPTZ NOT NULL,
+    last_seen_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (provider_id, external_id),
+    UNIQUE (id, provider_id),
+    UNIQUE (id, provider_id, performer_id),
+    FOREIGN KEY (last_import_run_id, provider_id) REFERENCES davisporn.import_runs(id, provider_id),
+    CHECK (last_seen_at >= first_seen_at AND updated_at >= created_at),
+    CHECK (languages IS NULL OR array_position(languages, NULL) IS NULL)
+);
+CREATE INDEX source_performers_performer_idx ON davisporn.source_performers(performer_id);
+CREATE INDEX source_performers_import_idx ON davisporn.source_performers(last_import_run_id, provider_id);
+
+CREATE TABLE davisporn.source_video_performers (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    source_video_id BIGINT NOT NULL,
+    provider_id BIGINT NOT NULL,
+    source_performer_id BIGINT,
+    raw_name TEXT NOT NULL CHECK (btrim(raw_name) <> '' AND octet_length(raw_name) <= 512),
+    resolution_status TEXT NOT NULL DEFAULT 'unresolved' CHECK (resolution_status IN ('unresolved', 'matched')),
+    confidence NUMERIC(4,3) NOT NULL DEFAULT 0 CHECK (confidence BETWEEN 0 AND 1),
+    last_import_run_id BIGINT,
+    observed_at TIMESTAMPTZ NOT NULL,
+    metadata JSONB NOT NULL DEFAULT '{}'::JSONB CHECK (jsonb_typeof(metadata) = 'object'),
+    FOREIGN KEY (source_video_id, provider_id) REFERENCES davisporn.source_videos(id, provider_id),
+    FOREIGN KEY (source_performer_id, provider_id) REFERENCES davisporn.source_performers(id, provider_id),
+    FOREIGN KEY (last_import_run_id, provider_id) REFERENCES davisporn.import_runs(id, provider_id),
+    CHECK ((source_performer_id IS NULL) = (resolution_status = 'unresolved'))
+);
+CREATE UNIQUE INDEX source_video_performers_matched_uq ON davisporn.source_video_performers(source_video_id, source_performer_id) WHERE source_performer_id IS NOT NULL;
+CREATE UNIQUE INDEX source_video_performers_raw_uq ON davisporn.source_video_performers(source_video_id, lower(btrim(raw_name))) WHERE source_performer_id IS NULL;
+CREATE INDEX source_video_performers_video_idx ON davisporn.source_video_performers(source_video_id, provider_id);
+CREATE INDEX source_video_performers_performer_idx ON davisporn.source_video_performers(source_performer_id, provider_id);
+CREATE INDEX source_video_performers_import_idx ON davisporn.source_video_performers(last_import_run_id, provider_id);
+
+CREATE TABLE davisporn.terms (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('category', 'tag', 'segment')),
+    slug TEXT NOT NULL CHECK (btrim(slug) <> '' AND octet_length(slug) <= 512),
+    name TEXT NOT NULL CHECK (btrim(name) <> ''),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (kind, slug),
+    UNIQUE (id, kind),
+    CHECK (updated_at >= created_at)
+);
+
+CREATE TABLE davisporn.source_terms (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    provider_id BIGINT NOT NULL REFERENCES davisporn.providers(id),
+    kind TEXT NOT NULL CHECK (kind IN ('category', 'tag', 'segment')),
+    external_key TEXT NOT NULL CHECK (btrim(external_key) <> '' AND octet_length(external_key) <= 512),
+    identity_kind TEXT NOT NULL CHECK (identity_kind IN ('external_id', 'source_url', 'name_only')),
+    raw_name TEXT NOT NULL CHECK (btrim(raw_name) <> ''),
+    source_url TEXT CHECK (source_url ~ '^https?://[^/[:space:]]+'),
+    term_id BIGINT,
+    reported_video_count BIGINT CHECK (reported_video_count >= 0),
+    metadata JSONB NOT NULL DEFAULT '{}'::JSONB CHECK (jsonb_typeof(metadata) = 'object'),
+    last_import_run_id BIGINT,
+    observed_at TIMESTAMPTZ NOT NULL,
+    UNIQUE (provider_id, kind, external_key),
+    UNIQUE (id, provider_id),
+    FOREIGN KEY (term_id, kind) REFERENCES davisporn.terms(id, kind),
+    FOREIGN KEY (last_import_run_id, provider_id) REFERENCES davisporn.import_runs(id, provider_id),
+    CHECK (identity_kind <> 'source_url' OR source_url IS NOT NULL)
+);
+CREATE INDEX source_terms_term_idx ON davisporn.source_terms(term_id, kind);
+CREATE INDEX source_terms_import_idx ON davisporn.source_terms(last_import_run_id, provider_id);
+
+CREATE TABLE davisporn.source_video_terms (
+    source_video_id BIGINT NOT NULL,
+    source_term_id BIGINT NOT NULL,
+    provider_id BIGINT NOT NULL,
+    last_import_run_id BIGINT,
+    observed_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (source_video_id, source_term_id),
+    FOREIGN KEY (source_video_id, provider_id) REFERENCES davisporn.source_videos(id, provider_id),
+    FOREIGN KEY (source_term_id, provider_id) REFERENCES davisporn.source_terms(id, provider_id),
+    FOREIGN KEY (last_import_run_id, provider_id) REFERENCES davisporn.import_runs(id, provider_id)
+);
+CREATE INDEX source_video_terms_video_idx ON davisporn.source_video_terms(source_video_id, provider_id);
+CREATE INDEX source_video_terms_term_idx ON davisporn.source_video_terms(source_term_id, provider_id, source_video_id);
+CREATE INDEX source_video_terms_import_idx ON davisporn.source_video_terms(last_import_run_id, provider_id);
+
+CREATE TABLE davisporn.source_performer_terms (
+    source_performer_id BIGINT NOT NULL,
+    source_term_id BIGINT NOT NULL,
+    provider_id BIGINT NOT NULL,
+    last_import_run_id BIGINT,
+    observed_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (source_performer_id, source_term_id),
+    FOREIGN KEY (source_performer_id, provider_id) REFERENCES davisporn.source_performers(id, provider_id),
+    FOREIGN KEY (source_term_id, provider_id) REFERENCES davisporn.source_terms(id, provider_id),
+    FOREIGN KEY (last_import_run_id, provider_id) REFERENCES davisporn.import_runs(id, provider_id)
+);
+CREATE INDEX source_performer_terms_owner_idx ON davisporn.source_performer_terms(source_performer_id, provider_id);
+CREATE INDEX source_performer_terms_term_idx ON davisporn.source_performer_terms(source_term_id, provider_id, source_performer_id);
+CREATE INDEX source_performer_terms_import_idx ON davisporn.source_performer_terms(last_import_run_id, provider_id);
+
+CREATE TABLE davisporn.organizations (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('studio', 'channel', 'sponsor', 'content_source', 'author')),
+    slug TEXT NOT NULL CHECK (btrim(slug) <> '' AND octet_length(slug) <= 512),
+    name TEXT NOT NULL CHECK (btrim(name) <> ''),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (kind, slug),
+    CHECK (updated_at >= created_at)
+);
+
+CREATE TABLE davisporn.source_organizations (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    provider_id BIGINT NOT NULL REFERENCES davisporn.providers(id),
+    organization_id BIGINT REFERENCES davisporn.organizations(id),
+    external_key TEXT NOT NULL CHECK (btrim(external_key) <> '' AND octet_length(external_key) <= 512),
+    identity_kind TEXT NOT NULL CHECK (identity_kind IN ('external_id', 'source_url', 'name_only')),
+    raw_name TEXT NOT NULL CHECK (btrim(raw_name) <> ''),
+    source_url TEXT CHECK (source_url ~ '^https?://[^/[:space:]]+'),
+    metadata JSONB NOT NULL DEFAULT '{}'::JSONB CHECK (jsonb_typeof(metadata) = 'object'),
+    raw_payload JSONB NOT NULL DEFAULT '{}'::JSONB CHECK (jsonb_typeof(raw_payload) = 'object'),
+    last_import_run_id BIGINT,
+    observed_at TIMESTAMPTZ NOT NULL,
+    UNIQUE (provider_id, external_key),
+    UNIQUE (id, provider_id),
+    FOREIGN KEY (last_import_run_id, provider_id) REFERENCES davisporn.import_runs(id, provider_id),
+    CHECK (identity_kind <> 'source_url' OR source_url IS NOT NULL)
+);
+CREATE INDEX source_organizations_canonical_idx ON davisporn.source_organizations(organization_id);
+CREATE INDEX source_organizations_import_idx ON davisporn.source_organizations(last_import_run_id, provider_id);
+
+CREATE TABLE davisporn.source_video_organizations (
+    source_video_id BIGINT NOT NULL,
+    source_organization_id BIGINT NOT NULL,
+    provider_id BIGINT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('studio', 'channel', 'sponsor', 'content_source', 'author')),
+    last_import_run_id BIGINT,
+    observed_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (source_video_id, source_organization_id, role),
+    FOREIGN KEY (source_video_id, provider_id) REFERENCES davisporn.source_videos(id, provider_id),
+    FOREIGN KEY (source_organization_id, provider_id) REFERENCES davisporn.source_organizations(id, provider_id),
+    FOREIGN KEY (last_import_run_id, provider_id) REFERENCES davisporn.import_runs(id, provider_id)
+);
+CREATE INDEX source_video_organizations_video_idx ON davisporn.source_video_organizations(source_video_id, provider_id);
+CREATE INDEX source_video_organizations_org_idx ON davisporn.source_video_organizations(source_organization_id, provider_id, source_video_id);
+CREATE INDEX source_video_organizations_import_idx ON davisporn.source_video_organizations(last_import_run_id, provider_id);
+
+CREATE TABLE davisporn.live_rooms (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    provider_id BIGINT NOT NULL REFERENCES davisporn.providers(id),
+    external_id TEXT NOT NULL CHECK (external_id = btrim(external_id) AND external_id <> '' AND octet_length(external_id) <= 512),
+    username TEXT NOT NULL CHECK (btrim(username) <> ''),
+    display_name TEXT,
+    description TEXT,
+    page_url TEXT CHECK (page_url ~ '^https?://[^/[:space:]]+'),
+    chat_url TEXT CHECK (chat_url ~ '^https?://[^/[:space:]]+'),
+    embed_url TEXT CHECK (embed_url ~ '^https://[^/[:space:]]+'),
+    embed_html TEXT,
+    gender_raw TEXT,
+    country_code TEXT CHECK (country_code ~ '^[A-Z]{2}$'),
+    location_text TEXT,
+    languages TEXT[],
+    metadata JSONB NOT NULL DEFAULT '{}'::JSONB CHECK (jsonb_typeof(metadata) = 'object'),
+    raw_payload JSONB NOT NULL DEFAULT '{}'::JSONB CHECK (jsonb_typeof(raw_payload) = 'object'),
+    last_import_run_id BIGINT,
+    first_seen_at TIMESTAMPTZ NOT NULL,
+    last_seen_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (provider_id, external_id),
+    UNIQUE (id, provider_id),
+    FOREIGN KEY (last_import_run_id, provider_id) REFERENCES davisporn.import_runs(id, provider_id),
+    CHECK (last_seen_at >= first_seen_at AND updated_at >= created_at),
+    CHECK (languages IS NULL OR array_position(languages, NULL) IS NULL)
+);
+CREATE INDEX live_rooms_import_idx ON davisporn.live_rooms(last_import_run_id, provider_id);
+
+CREATE TABLE davisporn.live_room_performers (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    live_room_id BIGINT NOT NULL,
+    provider_id BIGINT NOT NULL,
+    source_performer_id BIGINT,
+    raw_name TEXT NOT NULL CHECK (btrim(raw_name) <> '' AND octet_length(raw_name) <= 512),
+    resolution_status TEXT NOT NULL DEFAULT 'unresolved' CHECK (resolution_status IN ('unresolved', 'matched')),
+    confidence NUMERIC(4,3) NOT NULL DEFAULT 0 CHECK (confidence BETWEEN 0 AND 1),
+    last_import_run_id BIGINT,
+    observed_at TIMESTAMPTZ NOT NULL,
+    metadata JSONB NOT NULL DEFAULT '{}'::JSONB CHECK (jsonb_typeof(metadata) = 'object'),
+    FOREIGN KEY (live_room_id, provider_id) REFERENCES davisporn.live_rooms(id, provider_id),
+    FOREIGN KEY (source_performer_id, provider_id) REFERENCES davisporn.source_performers(id, provider_id),
+    FOREIGN KEY (last_import_run_id, provider_id) REFERENCES davisporn.import_runs(id, provider_id),
+    CHECK ((source_performer_id IS NULL) = (resolution_status = 'unresolved'))
+);
+CREATE UNIQUE INDEX live_room_performers_matched_uq ON davisporn.live_room_performers(live_room_id, source_performer_id) WHERE source_performer_id IS NOT NULL;
+CREATE UNIQUE INDEX live_room_performers_raw_uq ON davisporn.live_room_performers(live_room_id, lower(btrim(raw_name))) WHERE source_performer_id IS NULL;
+CREATE INDEX live_room_performers_room_idx ON davisporn.live_room_performers(live_room_id, provider_id);
+CREATE INDEX live_room_performers_performer_idx ON davisporn.live_room_performers(source_performer_id, provider_id);
+CREATE INDEX live_room_performers_import_idx ON davisporn.live_room_performers(last_import_run_id, provider_id);
+
+CREATE TABLE davisporn.live_room_state (
+    live_room_id BIGINT PRIMARY KEY,
+    provider_id BIGINT NOT NULL,
+    live_status TEXT NOT NULL DEFAULT 'unknown' CHECK (live_status IN ('unknown', 'online', 'offline', 'private', 'away', 'deleted')),
+    availability_raw TEXT,
+    viewer_count BIGINT CHECK (viewer_count >= 0),
+    room_subject TEXT,
+    snapshot_url TEXT CHECK (snapshot_url ~ '^https?://[^/[:space:]]+'),
+    quality_label TEXT,
+    is_hd BOOLEAN,
+    is_interactive BOOLEAN,
+    last_import_run_id BIGINT,
+    observed_at TIMESTAMPTZ NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    FOREIGN KEY (live_room_id, provider_id) REFERENCES davisporn.live_rooms(id, provider_id),
+    FOREIGN KEY (last_import_run_id, provider_id) REFERENCES davisporn.import_runs(id, provider_id),
+    CHECK (expires_at > observed_at)
+);
+CREATE INDEX live_room_state_import_idx ON davisporn.live_room_state(last_import_run_id, provider_id);
+CREATE INDEX live_room_state_owner_idx ON davisporn.live_room_state(live_room_id, provider_id);
+CREATE INDEX live_room_state_listing_idx ON davisporn.live_room_state(provider_id, live_status, viewer_count DESC NULLS LAST, live_room_id);
+CREATE INDEX live_room_state_expiry_idx ON davisporn.live_room_state(expires_at, live_room_id);
+
+CREATE TABLE davisporn.live_room_terms (
+    live_room_id BIGINT NOT NULL,
+    source_term_id BIGINT NOT NULL,
+    provider_id BIGINT NOT NULL,
+    last_import_run_id BIGINT,
+    observed_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (live_room_id, source_term_id),
+    FOREIGN KEY (live_room_id, provider_id) REFERENCES davisporn.live_rooms(id, provider_id),
+    FOREIGN KEY (source_term_id, provider_id) REFERENCES davisporn.source_terms(id, provider_id),
+    FOREIGN KEY (last_import_run_id, provider_id) REFERENCES davisporn.import_runs(id, provider_id)
+);
+CREATE INDEX live_room_terms_room_idx ON davisporn.live_room_terms(live_room_id, provider_id);
+CREATE INDEX live_room_terms_term_idx ON davisporn.live_room_terms(source_term_id, provider_id, live_room_id);
+CREATE INDEX live_room_terms_import_idx ON davisporn.live_room_terms(last_import_run_id, provider_id);
+
+CREATE TABLE davisporn.live_room_organizations (
+    live_room_id BIGINT NOT NULL,
+    source_organization_id BIGINT NOT NULL,
+    provider_id BIGINT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('studio', 'channel', 'sponsor', 'content_source', 'author')),
+    last_import_run_id BIGINT,
+    observed_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (live_room_id, source_organization_id, role),
+    FOREIGN KEY (live_room_id, provider_id) REFERENCES davisporn.live_rooms(id, provider_id),
+    FOREIGN KEY (source_organization_id, provider_id) REFERENCES davisporn.source_organizations(id, provider_id),
+    FOREIGN KEY (last_import_run_id, provider_id) REFERENCES davisporn.import_runs(id, provider_id)
+);
+CREATE INDEX live_room_organizations_room_idx ON davisporn.live_room_organizations(live_room_id, provider_id);
+CREATE INDEX live_room_organizations_org_idx ON davisporn.live_room_organizations(source_organization_id, provider_id, live_room_id);
+CREATE INDEX live_room_organizations_import_idx ON davisporn.live_room_organizations(last_import_run_id, provider_id);
+
+CREATE TABLE davisporn.media_assets (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    provider_id BIGINT NOT NULL REFERENCES davisporn.providers(id),
+    source_video_id BIGINT,
+    source_performer_id BIGINT,
+    live_room_id BIGINT,
+    role TEXT NOT NULL CHECK (role IN ('thumbnail', 'avatar', 'gallery', 'preview', 'sample_frame', 'snapshot')),
+    url TEXT NOT NULL CHECK (url ~ '^https?://[^/[:space:]]+'),
+    width INTEGER CHECK (width > 0),
+    height INTEGER CHECK (height > 0),
+    position INTEGER NOT NULL DEFAULT 0 CHECK (position >= 0),
+    observed_at TIMESTAMPTZ NOT NULL,
+    last_import_run_id BIGINT,
+    metadata JSONB NOT NULL DEFAULT '{}'::JSONB CHECK (jsonb_typeof(metadata) = 'object'),
+    CHECK (num_nonnulls(source_video_id, source_performer_id, live_room_id) = 1),
+    CHECK (role <> 'avatar' OR source_performer_id IS NOT NULL OR live_room_id IS NOT NULL),
+    CHECK (role <> 'sample_frame' OR source_video_id IS NOT NULL OR source_performer_id IS NOT NULL),
+    CHECK (role <> 'snapshot' OR live_room_id IS NOT NULL),
+    FOREIGN KEY (source_video_id, provider_id) REFERENCES davisporn.source_videos(id, provider_id),
+    FOREIGN KEY (source_performer_id, provider_id) REFERENCES davisporn.source_performers(id, provider_id),
+    FOREIGN KEY (live_room_id, provider_id) REFERENCES davisporn.live_rooms(id, provider_id),
+    FOREIGN KEY (last_import_run_id, provider_id) REFERENCES davisporn.import_runs(id, provider_id)
+);
+CREATE UNIQUE INDEX media_assets_video_position_uq ON davisporn.media_assets(source_video_id, role, position) WHERE source_video_id IS NOT NULL;
+CREATE UNIQUE INDEX media_assets_performer_position_uq ON davisporn.media_assets(source_performer_id, role, position) WHERE source_performer_id IS NOT NULL;
+CREATE UNIQUE INDEX media_assets_room_position_uq ON davisporn.media_assets(live_room_id, role, position) WHERE live_room_id IS NOT NULL;
+CREATE INDEX media_assets_video_idx ON davisporn.media_assets(source_video_id, provider_id) WHERE source_video_id IS NOT NULL;
+CREATE INDEX media_assets_performer_idx ON davisporn.media_assets(source_performer_id, provider_id) WHERE source_performer_id IS NOT NULL;
+CREATE INDEX media_assets_room_idx ON davisporn.media_assets(live_room_id, provider_id) WHERE live_room_id IS NOT NULL;
+CREATE INDEX media_assets_import_idx ON davisporn.media_assets(last_import_run_id, provider_id);
+CREATE INDEX media_assets_provider_idx ON davisporn.media_assets(provider_id, id);
+
+CREATE TABLE davisporn.source_tombstones (
+    provider_id BIGINT NOT NULL REFERENCES davisporn.providers(id),
+    entity_type TEXT NOT NULL CHECK (entity_type IN ('video', 'performer', 'live_room', 'term')),
+    external_id TEXT NOT NULL CHECK (external_id = btrim(external_id) AND external_id <> '' AND octet_length(external_id) <= 512),
+    reason TEXT NOT NULL CHECK (btrim(reason) <> ''),
+    confirmed_at TIMESTAMPTZ NOT NULL,
+    last_import_run_id BIGINT,
+    evidence JSONB NOT NULL CHECK (jsonb_typeof(evidence) = 'object' AND evidence <> '{}'::JSONB),
+    raw_payload JSONB NOT NULL DEFAULT '{}'::JSONB CHECK (jsonb_typeof(raw_payload) = 'object'),
+    revoked_at TIMESTAMPTZ,
+    revocation_reason TEXT,
+    PRIMARY KEY (provider_id, entity_type, external_id),
+    FOREIGN KEY (last_import_run_id, provider_id) REFERENCES davisporn.import_runs(id, provider_id),
+    CHECK ((revoked_at IS NULL AND revocation_reason IS NULL)
+        OR (revoked_at IS NOT NULL AND revoked_at >= confirmed_at AND btrim(revocation_reason) <> '' AND revocation_reason IS NOT NULL))
+);
+CREATE INDEX source_tombstones_import_idx ON davisporn.source_tombstones(last_import_run_id, provider_id);
+
+-- Routes point directly to the video. Redirect targets are selected from its active canonical route.
+CREATE TABLE davisporn.video_routes (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    video_id BIGINT NOT NULL REFERENCES davisporn.videos(id),
+    source_video_id BIGINT,
+    source_slug TEXT NOT NULL CHECK (source_slug ~ '^[a-z0-9][a-z0-9_-]{0,95}$'),
+    slug TEXT NOT NULL CHECK (btrim(slug) <> '' AND slug !~ '[/[:space:]?#]' AND octet_length(slug) <= 512),
+    route_status TEXT NOT NULL DEFAULT 'active' CHECK (route_status IN ('active', 'redirect', 'gone')),
+    is_canonical BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (source_slug, slug),
+    FOREIGN KEY (source_video_id, video_id) REFERENCES davisporn.source_videos(id, video_id),
+    CHECK (NOT is_canonical OR route_status = 'active'),
+    CHECK (updated_at >= created_at)
+);
+CREATE UNIQUE INDEX video_routes_canonical_uq ON davisporn.video_routes(video_id) WHERE is_canonical;
+CREATE INDEX video_routes_video_idx ON davisporn.video_routes(video_id);
+CREATE INDEX video_routes_source_video_idx ON davisporn.video_routes(source_video_id, video_id);
+
+CREATE TABLE davisporn.legacy_video_map (
+    snapshot_sha256 TEXT NOT NULL CHECK (snapshot_sha256 ~ '^[0-9a-f]{64}$'),
+    legacy_id TEXT NOT NULL CHECK (btrim(legacy_id) <> '' AND octet_length(legacy_id) <= 512),
+    legacy_rowid BIGINT CHECK (legacy_rowid >= 1),
+    source_video_id BIGINT NOT NULL,
+    video_id BIGINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (snapshot_sha256, legacy_id),
+    UNIQUE (snapshot_sha256, legacy_rowid),
+    FOREIGN KEY (source_video_id, video_id) REFERENCES davisporn.source_videos(id, video_id)
+);
+CREATE INDEX legacy_video_map_source_idx ON davisporn.legacy_video_map(source_video_id, video_id);
+
+CREATE TABLE davisporn.video_localizations (
+    video_id BIGINT NOT NULL REFERENCES davisporn.videos(id),
+    locale TEXT NOT NULL CHECK (locale ~ '^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$'),
+    title TEXT NOT NULL CHECK (btrim(title) <> ''),
+    description TEXT,
+    origin TEXT NOT NULL CHECK (origin IN ('source', 'manual', 'machine')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (video_id, locale),
+    CHECK (updated_at >= created_at)
+);
+
+CREATE TABLE davisporn.video_field_overrides (
+    video_id BIGINT NOT NULL REFERENCES davisporn.videos(id),
+    field_name TEXT NOT NULL CHECK (field_name IN ('title', 'description', 'duration_seconds', 'publication_status', 'primary_source_video_id', 'performers', 'terms', 'organizations', 'thumbnail')),
+    value JSONB NOT NULL,
+    reason TEXT NOT NULL CHECK (btrim(reason) <> ''),
+    changed_by TEXT NOT NULL CHECK (btrim(changed_by) <> ''),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (video_id, field_name),
+    CHECK (updated_at >= created_at)
+);
+
+CREATE TABLE davisporn.video_field_locks (
+    video_id BIGINT NOT NULL REFERENCES davisporn.videos(id),
+    field_name TEXT NOT NULL CHECK (field_name IN ('title', 'description', 'duration_seconds', 'publication_status', 'primary_source_video_id', 'performers', 'terms', 'organizations', 'thumbnail')),
+    locked_by TEXT NOT NULL CHECK (btrim(locked_by) <> ''),
+    reason TEXT NOT NULL CHECK (btrim(reason) <> ''),
+    locked_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    expires_at TIMESTAMPTZ,
+    PRIMARY KEY (video_id, field_name),
+    CHECK (expires_at IS NULL OR expires_at > locked_at)
+);
+
+CREATE TABLE davisporn.performer_profile_observations (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    performer_id BIGINT NOT NULL REFERENCES davisporn.performers(id),
+    source_performer_id BIGINT,
+    provider_id BIGINT,
+    field_name TEXT NOT NULL CHECK (btrim(field_name) <> ''),
+    value JSONB NOT NULL,
+    raw_value TEXT,
+    confidence NUMERIC(4,3) NOT NULL CHECK (confidence BETWEEN 0 AND 1),
+    is_selected BOOLEAN NOT NULL DEFAULT FALSE,
+    conflict_group TEXT,
+    evidence JSONB NOT NULL DEFAULT '{}'::JSONB CHECK (jsonb_typeof(evidence) = 'object'),
+    parser_version TEXT NOT NULL CHECK (btrim(parser_version) <> ''),
+    observed_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (source_performer_id, provider_id, performer_id) REFERENCES davisporn.source_performers(id, provider_id, performer_id),
+    CHECK (num_nonnulls(source_performer_id, provider_id) IN (0, 2))
+);
+CREATE INDEX performer_profile_observations_owner_idx ON davisporn.performer_profile_observations(performer_id, field_name, observed_at DESC);
+CREATE INDEX performer_profile_observations_source_idx ON davisporn.performer_profile_observations(source_performer_id, provider_id, performer_id);
+CREATE UNIQUE INDEX performer_profile_observations_selected_uq ON davisporn.performer_profile_observations(performer_id, field_name) WHERE is_selected;
+
+-- Workers materialize their chosen title and taxonomy text; no cross-table trigger or source JSON scan.
+CREATE TABLE davisporn.video_search_documents (
+    video_id BIGINT NOT NULL REFERENCES davisporn.videos(id),
+    locale TEXT NOT NULL CHECK (locale ~ '^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$'),
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    projection_version TEXT NOT NULL CHECK (btrim(projection_version) <> ''),
+    search_vector TSVECTOR GENERATED ALWAYS AS (
+        setweight(to_tsvector('pg_catalog.simple'::REGCONFIG, title), 'A')
+        || setweight(to_tsvector('pg_catalog.simple'::REGCONFIG, body), 'B')
+    ) STORED,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (video_id, locale)
+);
+CREATE INDEX video_search_documents_search_idx ON davisporn.video_search_documents USING GIN(search_vector);
+
+COMMIT;

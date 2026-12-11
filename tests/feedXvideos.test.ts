@@ -92,4 +92,11 @@ describe('XVideos DB Feeds (info.xvideos.net/db)', () => {
     expect(rows[0].url).toBe('https://www.xvideos.com/video.ubihfhb146f/20230130_000954.mp4');
     expect(rows[0].source_site).toBe('xvideos.com');
   });
+
+  it('prioritizes Full ~3-7M database export presets at the top', () => {
+    expect(XVIDEOS_FEED_PRESETS[0].id).toBe('xvideos-full-gz');
+    expect(XVIDEOS_FEED_PRESETS[0].label).toContain('Pełna baza');
+    expect(XVIDEOS_FEED_PRESETS[1].id).toBe('xvideos-full-zip');
+    expect(XVIDEOS_FEED_PRESETS[1].label).toContain('Pełna baza');
+  });
 });

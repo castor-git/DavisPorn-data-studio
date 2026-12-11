@@ -16,7 +16,7 @@ export interface SourceCatalogEntry {
   urlOrEndpoint: string;
   description: string;
   fields: SourceCatalogField[];
-  tabTarget?: 'pornhub' | 'tube_vod' | 'partner' | 'live_cams' | 'custom' | 'api';
+  tabTarget?: 'json_api' | 'csv_db' | 'removals' | 'live_cams' | 'rss_custom';
   presetId?: string;
   endpoint?: string;
   templateId?: number | string;
@@ -37,29 +37,29 @@ export const PRESET_SOURCES_CATALOG: SourceCatalogEntry[] = [
     urlOrEndpoint: 'https://www.pornhub.com/files/pornhub.com-db.zip',
     description:
       'Strumieniowy ekstraktor profili modelek i gwiazd prosto z oficjalnego archiwum DB (.ZIP). Nie blokowany przez regionalne IP (sfw-page).',
-    tabTarget: 'pornhub',
+    tabTarget: 'csv_db',
     presetId: 'pornhub-db-stars',
     fields: [
-      {name: 'record_type', description: 'Typ rekordu (star_profile)', type: 'TEXT', targetColumnSuggestion: 'api_status'},
+      {name: 'record_type', description: 'Typ rekordu (star_profile — tylko klasyfikacja encji, nie api_status)', type: 'TEXT'},
       {name: 'id', description: 'Unikalny identyfikator z prefiksem (pornhub:star:slug)', type: 'TEXT', targetColumnSuggestion: 'external_id'},
       {name: 'raw_id', description: 'Identyfikator bazowy (star:slug)', type: 'TEXT', targetColumnSuggestion: 'external_id'},
-      {name: 'star_name', description: 'Imię i nazwisko / pseudonim modelki', type: 'TEXT', targetColumnSuggestion: 'title'},
-      {name: 'title', description: 'Tytuł wpisu (nazwa modelki)', type: 'TEXT', targetColumnSuggestion: 'title'},
-      {name: 'models', description: 'Lista modelek (nazwa modelki)', type: 'TEXT', targetColumnSuggestion: 'pornstars'},
-      {name: 'models_list', description: 'Tablica nazw modelek [star_name]', type: 'JSON', targetColumnSuggestion: 'pornstars'},
-      {name: 'url', description: 'Oficjalny adres profilu w serwisie Pornhub', type: 'TEXT', targetColumnSuggestion: 'url'},
-      {name: 'star_url', description: 'Adres URL strony profilowej wykonawcy', type: 'TEXT', targetColumnSuggestion: 'url'},
-      {name: 'profile_page_url', description: 'Alternatywny URL strony profilowej', type: 'TEXT', targetColumnSuggestion: 'url'},
+      {name: 'star_name', description: 'Imię i nazwisko / pseudonim modelki', type: 'TEXT', targetColumnSuggestion: 'display_name'},
+      {name: 'title', description: 'Alternatywna nazwa profilu (niższy priorytet niż star_name)', type: 'TEXT', targetColumnSuggestion: 'display_name'},
+      {name: 'models', description: 'Aliasy nazw profilu (JSONB $.name_aliases — nie pornstars)', type: 'TEXT', targetColumnSuggestion: 'aliases'},
+      {name: 'models_list', description: 'Tablica aliasów nazw profilu [star_name]', type: 'JSON', targetColumnSuggestion: 'aliases'},
+      {name: 'star_url', description: 'Oficjalny URL strony profilowej wykonawcy', type: 'TEXT', targetColumnSuggestion: 'profile_url'},
+      {name: 'profile_page_url', description: 'Alternatywny URL strony profilowej', type: 'TEXT', targetColumnSuggestion: 'profile_url'},
+      {name: 'url', description: 'URL profilu wykonawcy', type: 'TEXT', targetColumnSuggestion: 'profile_url'},
       {name: 'star_thumb', description: 'Oficjalny awatar profilu modelki (/pics/pornstars/...)', type: 'TEXT', targetColumnSuggestion: 'profile_image'},
       {name: 'profile_image', description: 'Awatar profilu gwiazdy ze ścieżki /pics/pornstars/...', type: 'TEXT', targetColumnSuggestion: 'profile_image'},
-      {name: 'thumb_url', description: 'Główny adres miniatury (awatar lub klatka wideo)', type: 'TEXT', targetColumnSuggestion: 'thumb_url'},
-      {name: 'video_thumb_sample', description: 'Przykładowa miniatura z wideo (/videos/...)', type: 'TEXT', targetColumnSuggestion: 'thumb_url'},
+      {name: 'thumb_url', description: 'Miniatura profilu (rola=thumbnail)', type: 'TEXT', targetColumnSuggestion: 'thumb_url'},
+      {name: 'video_thumb_sample', description: 'Przykładowa klatka z wideo (/videos/ — rola=sample_frame, nigdy nie nadpisuje awatara)', type: 'TEXT', targetColumnSuggestion: 'sample_frame'},
       {name: 'gender', description: 'Płeć modela / wykonawcy (female / male / trans)', type: 'TEXT', targetColumnSuggestion: 'gender'},
-      {name: 'videos_count_all', description: 'Łączna liczba filmów modelki w serwisie', type: 'INTEGER', targetColumnSuggestion: 'views'},
-      {name: 'views', description: 'Liczba filmów zmapowana na kolumnę liczbową', type: 'INTEGER', targetColumnSuggestion: 'views'},
-      {name: 'categories', description: 'Kategorie (Pornhub Stars, gender)', type: 'TEXT', targetColumnSuggestion: 'categories'},
-      {name: 'keywords', description: 'Słowa kluczowe (pornstar, pornhub, gender)', type: 'TEXT', targetColumnSuggestion: 'keywords'},
-      {name: 'api_status', description: 'Status aktywności rekordu (active)', type: 'TEXT', targetColumnSuggestion: 'api_status'},
+      {name: 'videos_count_all', description: 'Łączna liczba filmów modelki w serwisie', type: 'INTEGER', targetColumnSuggestion: 'reported_video_count'},
+      {name: 'views', description: 'Alias liczby filmów w katalogu profili (nie odsłony wideo)', type: 'INTEGER', targetColumnSuggestion: 'reported_video_count'},
+      {name: 'categories', description: 'Kategorie profilu (source_terms / source_performer_terms)', type: 'TEXT', targetColumnSuggestion: 'categories'},
+      {name: 'keywords', description: 'Słowa kluczowe profilu (source_terms / source_performer_terms)', type: 'TEXT', targetColumnSuggestion: 'keywords'},
+      {name: 'api_status', description: 'Dostępność profilu u dostawcy (availability_status)', type: 'TEXT', targetColumnSuggestion: 'availability_status'},
       {name: 'source_site', description: 'Domena źródłowa (pornhub.com)', type: 'TEXT', targetColumnSuggestion: 'source_site'},
     ],
   },
@@ -72,28 +72,28 @@ export const PRESET_SOURCES_CATALOG: SourceCatalogEntry[] = [
     urlOrEndpoint: 'https://www.pornhub.com/webmasters/stars_detailed',
     description:
       'Oficjalny endpoint JSON z pełnymi profilami modelek (star_name, star_thumb, star_url, gender, videos_count_all).',
-    tabTarget: 'pornhub',
+    tabTarget: 'json_api',
     presetId: 'pornhub-stars-detailed',
     fields: [
-      {name: 'record_type', description: 'Typ rekordu (star_profile)', type: 'TEXT', targetColumnSuggestion: 'api_status'},
+      {name: 'record_type', description: 'Typ rekordu (star_profile — tylko klasyfikacja encji, nie api_status)', type: 'TEXT'},
       {name: 'id', description: 'Unikalny identyfikator (pornhub:star:slug)', type: 'TEXT', targetColumnSuggestion: 'external_id'},
       {name: 'raw_id', description: 'Bazowy ID (star:slug)', type: 'TEXT', targetColumnSuggestion: 'external_id'},
-      {name: 'star_name', description: 'Nazwa wykonawczyni / wykonawcy', type: 'TEXT', targetColumnSuggestion: 'title'},
-      {name: 'title', description: 'Tytuł profilu', type: 'TEXT', targetColumnSuggestion: 'title'},
-      {name: 'models', description: 'Nazwa modelki w kolumnie pornstars', type: 'TEXT', targetColumnSuggestion: 'pornstars'},
-      {name: 'models_list', description: 'Tablica nazw modelek', type: 'JSON', targetColumnSuggestion: 'pornstars'},
+      {name: 'star_name', description: 'Nazwa wykonawczyni / wykonawcy', type: 'TEXT', targetColumnSuggestion: 'display_name'},
+      {name: 'title', description: 'Alternatywna nazwa profilu', type: 'TEXT', targetColumnSuggestion: 'display_name'},
+      {name: 'models', description: 'Aliasy nazw tego profilu (JSONB $.name_aliases)', type: 'TEXT', targetColumnSuggestion: 'aliases'},
+      {name: 'models_list', description: 'Tablica aliasów nazw profilu', type: 'JSON', targetColumnSuggestion: 'aliases'},
       {name: 'star_thumb', description: 'Oficjalny awatar profilowy (https://ei.phncdn.com/pics/pornstars/...)', type: 'TEXT', targetColumnSuggestion: 'profile_image'},
       {name: 'profile_image', description: 'Zdjęcie profilowe modelki (/pics/pornstars/...)', type: 'TEXT', targetColumnSuggestion: 'profile_image'},
-      {name: 'thumb_url', description: 'Adres miniatury profilowej', type: 'TEXT', targetColumnSuggestion: 'thumb_url'},
-      {name: 'star_url', description: 'Oficjalny URL profilu Pornhub', type: 'TEXT', targetColumnSuggestion: 'url'},
-      {name: 'url', description: 'URL profilu', type: 'TEXT', targetColumnSuggestion: 'url'},
-      {name: 'profile_page_url', description: 'Adres URL strony profilowej', type: 'TEXT', targetColumnSuggestion: 'url'},
+      {name: 'thumb_url', description: 'Miniatura profilowa (rola=thumbnail)', type: 'TEXT', targetColumnSuggestion: 'thumb_url'},
+      {name: 'star_url', description: 'Oficjalny URL profilu Pornhub', type: 'TEXT', targetColumnSuggestion: 'profile_url'},
+      {name: 'url', description: 'URL profilu', type: 'TEXT', targetColumnSuggestion: 'profile_url'},
+      {name: 'profile_page_url', description: 'Adres URL strony profilowej', type: 'TEXT', targetColumnSuggestion: 'profile_url'},
       {name: 'gender', description: 'Wykryta płeć (female / male / trans)', type: 'TEXT', targetColumnSuggestion: 'gender'},
-      {name: 'videos_count_all', description: 'Łączna liczba wideo wykonawcy', type: 'INTEGER', targetColumnSuggestion: 'views'},
-      {name: 'views', description: 'Liczba wideo zmapowana na views', type: 'INTEGER', targetColumnSuggestion: 'views'},
-      {name: 'categories', description: 'Kategorie (Pornhub Stars, gender)', type: 'TEXT', targetColumnSuggestion: 'categories'},
-      {name: 'keywords', description: 'Słowa kluczowe (pornstar, pornhub, gender)', type: 'TEXT', targetColumnSuggestion: 'keywords'},
-      {name: 'api_status', description: 'Status aktywności w API (active)', type: 'TEXT', targetColumnSuggestion: 'api_status'},
+      {name: 'videos_count_all', description: 'Łączna liczba wideo wykonawcy', type: 'INTEGER', targetColumnSuggestion: 'reported_video_count'},
+      {name: 'views', description: 'Alias liczby filmów w katalogu profili', type: 'INTEGER', targetColumnSuggestion: 'reported_video_count'},
+      {name: 'categories', description: 'Kategorie profilu (source_terms / source_performer_terms)', type: 'TEXT', targetColumnSuggestion: 'categories'},
+      {name: 'keywords', description: 'Słowa kluczowe profilu (source_terms / source_performer_terms)', type: 'TEXT', targetColumnSuggestion: 'keywords'},
+      {name: 'api_status', description: 'Dostępność profilu u dostawcy (availability_status)', type: 'TEXT', targetColumnSuggestion: 'availability_status'},
       {name: 'source_site', description: 'Domena (pornhub.com)', type: 'TEXT', targetColumnSuggestion: 'source_site'},
     ],
   },
@@ -106,7 +106,7 @@ export const PRESET_SOURCES_CATALOG: SourceCatalogEntry[] = [
     urlOrEndpoint: 'https://www.pornhub.com/webmasters/search?ordering=newest&thumbsize=large_hd&page=1',
     description:
       'Paginowane wyszukiwanie filmów JSON API z filtrami po frazie, kategorii, tagach, gwiazdach, sortowaniu i okresie.',
-    tabTarget: 'pornhub',
+    tabTarget: 'json_api',
     presetId: 'pornhub-api-search',
     fields: [
       {name: 'record_type', description: 'Typ wpisu (video)', type: 'TEXT'},
@@ -147,7 +147,7 @@ export const PRESET_SOURCES_CATALOG: SourceCatalogEntry[] = [
     urlOrEndpoint: 'https://www.pornhub.com/files/pornhub.com-db.zip',
     description:
       'Oficjalny pełny zrzut bazy wideo Pornhub Webmasters (~1.6 GB) w formacie CSV z separatorem pipe (|) i 13 kolumnami.',
-    tabTarget: 'pornhub',
+    tabTarget: 'csv_db',
     presetId: 'pornhub-db-zip',
     fields: [
       {name: 'id', description: 'ID filmu z prefiksem domeny (pornhub:viewkey)', type: 'TEXT', targetColumnSuggestion: 'external_id'},
@@ -188,7 +188,7 @@ export const PRESET_SOURCES_CATALOG: SourceCatalogEntry[] = [
     urlOrEndpoint: 'https://www.pornhub.com/files/deleted.csv',
     description:
       'Oficjalna lista usuniętych filmów z bazy Pornhub (numeric_id, viewkey, URL) do synchronizacji i kasowania.',
-    tabTarget: 'pornhub',
+    tabTarget: 'removals',
     presetId: 'pornhub-deleted-csv',
     fields: [
       {name: 'id', description: 'Prefiksowany identyfikator (pornhub:viewkey)', type: 'TEXT', targetColumnSuggestion: 'external_id'},
@@ -212,7 +212,7 @@ export const PRESET_SOURCES_CATALOG: SourceCatalogEntry[] = [
     urlOrEndpoint: 'https://www.eporner.com/api/v2/feeds/csv/',
     description:
       'Oficjalny feed CSV Eporner o 9 polach: id|title|url|length_sec|length_min|categories|keywords|thumbnail|quality|models.',
-    tabTarget: 'tube_vod',
+    tabTarget: 'csv_db',
     fields: [
       {name: 'id', description: 'Unikalny identyfikator wideo Eporner', type: 'TEXT', targetColumnSuggestion: 'external_id'},
       {name: 'title', description: 'Tytuł filmu', type: 'TEXT', targetColumnSuggestion: 'title'},
@@ -241,7 +241,7 @@ export const PRESET_SOURCES_CATALOG: SourceCatalogEntry[] = [
     urlOrEndpoint: 'https://www.eporner.com/api/v2/feeds/rss/',
     description:
       'Oficjalny feed RSS 2.0 Eporner z elementami media:thumbnail i opisami wideo.',
-    tabTarget: 'tube_vod',
+    tabTarget: 'rss_custom',
     fields: [
       {name: 'id', description: 'ID wideo wyciągnięte z linku', type: 'TEXT', targetColumnSuggestion: 'external_id'},
       {name: 'raw_id', description: 'Surowy identyfikator wideo', type: 'TEXT', targetColumnSuggestion: 'external_id'},
@@ -268,7 +268,7 @@ export const PRESET_SOURCES_CATALOG: SourceCatalogEntry[] = [
     urlOrEndpoint: 'https://info.xvideos.net/db/xvideos.com-week.csv.zip',
     description:
       'Oficjalne zrzuty bazy XVideos (info.xvideos.net/db: week, full, premium) z 15-17 polami rozdzielonymi średnikiem (;).',
-    tabTarget: 'tube_vod',
+    tabTarget: 'csv_db',
     fields: [
       {name: 'id', description: 'ID z prefiksem domeny (xvideos:hash_id)', type: 'TEXT', targetColumnSuggestion: 'external_id'},
       {name: 'raw_id', description: 'Surowy identyfikator hash lub numeryczny', type: 'TEXT', targetColumnSuggestion: 'external_id'},
@@ -306,7 +306,7 @@ export const PRESET_SOURCES_CATALOG: SourceCatalogEntry[] = [
     format: 'JSON API',
     urlOrEndpoint: 'https://api.redtube.com/?data=redtube.Videos.searchVideos&output=json',
     description: 'Oficjalne publiczne API katalogu wideo serwisu RedTube.',
-    tabTarget: 'tube_vod',
+    tabTarget: 'json_api',
     fields: [
       {name: 'id', description: 'ID wideo z prefiksem (redtube:video_id)', type: 'TEXT', targetColumnSuggestion: 'external_id'},
       {name: 'video_id', description: 'Identyfikator wideo w serwisie RedTube', type: 'TEXT', targetColumnSuggestion: 'external_id'},
@@ -337,7 +337,7 @@ export const PRESET_SOURCES_CATALOG: SourceCatalogEntry[] = [
     format: 'JSON API',
     urlOrEndpoint: 'https://www.youporn.com/api/webmasters/search?thumbsize=large_hd',
     description: 'Konektor wideo API YouPorn z miniaturami i metadanymi.',
-    tabTarget: 'tube_vod',
+    tabTarget: 'json_api',
     fields: [
       {name: 'id', description: 'Prefiksowane ID wideo (youporn:id)', type: 'TEXT', targetColumnSuggestion: 'external_id'},
       {name: 'video_id', description: 'Identyfikator wideo w serwisie', type: 'TEXT', targetColumnSuggestion: 'external_id'},
@@ -371,7 +371,7 @@ export const PRESET_SOURCES_CATALOG: SourceCatalogEntry[] = [
     urlOrEndpoint: 'https://[txxx|hclips|hdzog|hotmovs|manysex|...]/admin/feeds/videos_feed.php',
     description:
       'Wszystkie oficjalne kolumny feedów silnika Kernel Video Sharing (KVS) dla 13 domen (txxx, hclips, hdzog, hotmovs, manysex, ooxxx, pornl, senzuri, tubepornclassic, upornia, vjav, voyeurhit, desi-porn).',
-    tabTarget: 'partner',
+    tabTarget: 'csv_db',
     fields: [
       {name: 'id', description: 'Unikalny identyfikator wideo (z prefiksem domeny, np. txxx:12345)', type: 'TEXT', targetColumnSuggestion: 'external_id'},
       {name: 'raw_id', description: 'Surowy identyfikator numeryczny z bazy KVS', type: 'TEXT', targetColumnSuggestion: 'external_id'},
@@ -566,7 +566,7 @@ export const PRESET_SOURCES_CATALOG: SourceCatalogEntry[] = [
     format: 'JSON REST API',
     urlOrEndpoint: '/video/search/',
     description: 'Endpoint wyszukiwania filmów Eporner z filtrami sortowania, jakości, miniatur i paginacji.',
-    tabTarget: 'api',
+    tabTarget: 'json_api',
     fields: [
       {name: 'id', description: 'Unikalne ID wideo Eporner', type: 'TEXT', targetColumnSuggestion: 'external_id'},
       {name: 'title', description: 'Tytuł filmu', type: 'TEXT', targetColumnSuggestion: 'title'},
@@ -593,7 +593,7 @@ export const PRESET_SOURCES_CATALOG: SourceCatalogEntry[] = [
     format: 'JSON REST API',
     urlOrEndpoint: '/video/id/',
     description: 'Pobiera pełne metadane pojedynczego filmu na podstawie identyfikatora wideo.',
-    tabTarget: 'api',
+    tabTarget: 'json_api',
     fields: [
       {name: 'id', description: 'ID filmu Eporner', type: 'TEXT', targetColumnSuggestion: 'external_id'},
       {name: 'title', description: 'Tytuł wideo', type: 'TEXT', targetColumnSuggestion: 'title'},
@@ -618,7 +618,7 @@ export const PRESET_SOURCES_CATALOG: SourceCatalogEntry[] = [
     format: 'JSON REST API',
     urlOrEndpoint: '/video/removed/',
     description: 'Zwraca listę identyfikatorów usuniętych filmów do synchronizacji statusu w bazie.',
-    tabTarget: 'api',
+    tabTarget: 'removals',
     fields: [
       {name: 'id', description: 'Identyfikator usuniętego filmu', type: 'TEXT', targetColumnSuggestion: 'external_id'},
       {name: 'status', description: 'Status usunięcia z API', type: 'TEXT', targetColumnSuggestion: 'api_status'},
@@ -632,11 +632,11 @@ export const PRESET_SOURCES_CATALOG: SourceCatalogEntry[] = [
     format: 'JSON REST API',
     urlOrEndpoint: '/pornstars/',
     description: 'Pobiera listę gwiazd i modelek zarejestrowanych w katalogu Eporner wraz z liczbą filmów.',
-    tabTarget: 'api',
+    tabTarget: 'json_api',
     fields: [
-      {name: 'name', description: 'Nazwa / pseudonim gwiazdy lub modelki', type: 'TEXT', targetColumnSuggestion: 'title'},
-      {name: 'url', description: 'Adres URL strony profilowej wykonawcy', type: 'TEXT', targetColumnSuggestion: 'url'},
-      {name: 'total_videos', description: 'Łączna liczba filmów wykonawcy w Eporner', type: 'INTEGER', targetColumnSuggestion: 'views'},
+      {name: 'name', description: 'Nazwa / pseudonim gwiazdy lub modelki', type: 'TEXT', targetColumnSuggestion: 'display_name'},
+      {name: 'url', description: 'Adres URL strony profilowej wykonawcy', type: 'TEXT', targetColumnSuggestion: 'profile_url'},
+      {name: 'total_videos', description: 'Łączna liczba filmów wykonawcy w Eporner', type: 'INTEGER', targetColumnSuggestion: 'reported_video_count'},
     ],
   },
   {
@@ -647,7 +647,7 @@ export const PRESET_SOURCES_CATALOG: SourceCatalogEntry[] = [
     format: 'JSON REST API',
     urlOrEndpoint: '/categories/',
     description: 'Pobiera spis wszystkich kategorii tematycznych Eporner.',
-    tabTarget: 'api',
+    tabTarget: 'json_api',
     fields: [
       {name: 'name', description: 'Nazwa kategorii', type: 'TEXT', targetColumnSuggestion: 'categories'},
       {name: 'url', description: 'Adres URL strony kategorii', type: 'TEXT', targetColumnSuggestion: 'url'},
@@ -662,7 +662,7 @@ export const PRESET_SOURCES_CATALOG: SourceCatalogEntry[] = [
     format: 'JSON oEmbed',
     urlOrEndpoint: '/oembed/',
     description: 'Oficjalny standard oEmbed zwracający kod HTML odtwarzacza, wymiary i miniaturę.',
-    tabTarget: 'api',
+    tabTarget: 'json_api',
     fields: [
       {name: 'title', description: 'Tytuł materiału', type: 'TEXT', targetColumnSuggestion: 'title'},
       {name: 'author_name', description: 'Autor / właściciel materiału', type: 'TEXT'},
@@ -715,7 +715,7 @@ export function buildCompleteSourcesCatalog(options?: {
         '(zaimportowany bufor)',
       description: `Wykryto ${fieldsList.length} unikalnych pól z odczytanych ${options.previewData.records.length} rekordów w bieżącym podglądzie.`,
       fields: fieldsList,
-      tabTarget: 'custom',
+      tabTarget: 'rss_custom',
     });
   }
 

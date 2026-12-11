@@ -1,5 +1,5 @@
 import {Check, ChevronDown, ChevronUp, Sparkles, Wand2, X} from 'lucide-react';
-import {useEffect, useState} from 'react';
+import {useEffect, useMemo, useState} from 'react';
 import {apiFetch} from '../api';
 import type {
   MappingRule,
@@ -8,6 +8,8 @@ import type {
   SmartMapperResponse,
   SmartMapperSuggestion,
 } from '../types';
+import {type SmartColumnDef, useSmartTable} from '../utils/useSmartTable';
+import {SmartTableColumnsButton, SmartTableTh} from './common/SmartTableControls';
 
 interface EditableSuggestion extends SmartMapperSuggestion {
   included: boolean;
@@ -35,6 +37,7 @@ const TRANSFORM_OPTIONS = [
   'to_bool',
   'json_dump',
   'join_comma',
+  'xhamster_keywords',
   'strip',
   'lowercase',
   'uppercase',
@@ -134,6 +137,12 @@ export function SmartMapperPanel({
         target_column: s.target_column.trim(),
         transform: s.transform.trim() || 'none',
         enabled: true,
+        ...(s.target_table ? {target_table: s.target_table} : {}),
+        ...(s.entity_type ? {entity_type: s.entity_type} : {}),
+        ...(s.json_path ? {json_path: s.json_path} : {}),
+        ...(s.rule_id ? {rule_id: s.rule_id} : {}),
+        ...(s.null_policy ? {null_policy: s.null_policy} : {}),
+        ...(s.verification_status ? {verification_status: s.verification_status} : {}),
       }));
 
     if (!selectedRules.length) {
@@ -151,6 +160,28 @@ export function SmartMapperPanel({
   }
 
   const selectedCount = editableSuggestions.filter((s) => s.included).length;
+
+  const indexedSuggestions = useMemo(
+    () => editableSuggestions.map((s, origIdx) => ({...s, origIdx})),
+    [editableSuggestions],
+  );
+
+  const smartMapperCols = useMemo<SmartColumnDef<EditableSuggestion & {origIdx: number}>[]>(
+    () => [
+      {key: 'included', label: 'Wyb.', defaultWidth: 64},
+      {key: 'source_path', label: 'Kolumna CSV / próbka', defaultWidth: 205},
+      {key: 'target_column', label: 'Kolumna SQL', defaultWidth: 190},
+      {key: 'transform', label: 'Transformacja', defaultWidth: 140},
+      {key: 'confidence', label: 'Pewność / powód', defaultWidth: 230},
+    ],
+    [],
+  );
+
+  const smartMapperTable = useSmartTable({
+    tableId: 'smart_mapper_suggestions',
+    columns: smartMapperCols,
+    rows: indexedSuggestions,
+  });
 
   return (
     <div className="mb-4 rounded-lg border border-indigo-200 bg-indigo-50/50 p-3.5">
@@ -226,17 +257,22 @@ export function SmartMapperPanel({
                 <span className="font-semibold">{result.source_fields.length}</span> kolumn źródłowych
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setResult(null);
-                setEditableSuggestions([]);
-              }}
-              aria-label="Zamknij sugestie Smart Mapper"
-              className="rounded p-1 text-slate-400 hover:bg-white hover:text-slate-700 cursor-pointer"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
+            <div className="flex items-center gap-1.5">
+              {editableSuggestions.length > 0 && (
+                <SmartTableColumnsButton table={smartMapperTable} compact />
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setResult(null);
+                  setEditableSuggestions([]);
+                }}
+                aria-label="Zamknij sugestie Smart Mapper"
+                className="rounded p-1 text-slate-400 hover:bg-white hover:text-slate-700 cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
 
           {editableSuggestions.length > 0 ? (
@@ -244,77 +280,108 @@ export function SmartMapperPanel({
               <table className="w-full border-collapse text-left text-[11px]">
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50 text-slate-500">
-                    <th className="px-2.5 py-1.5 font-medium">Wyb.</th>
-                    <th className="px-2.5 py-1.5 font-medium">Kolumna CSV / próbka</th>
-                    <th className="px-2.5 py-1.5 font-medium">Kolumna SQL</th>
-                    <th className="px-2.5 py-1.5 font-medium">Transformacja</th>
-                    <th className="px-2.5 py-1.5 font-medium">Pewność / powód</th>
+                    <SmartTableTh table={smartMapperTable} colKey="included" className="px-2.5 py-1.5" />
+                    <SmartTableTh table={smartMapperTable} colKey="source_path" className="px-2.5 py-1.5" />
+                    <SmartTableTh table={smartMapperTable} colKey="target_column" className="px-2.5 py-1.5" />
+                    <SmartTableTh table={smartMapperTable} colKey="transform" className="px-2.5 py-1.5" />
+                    <SmartTableTh table={smartMapperTable} colKey="confidence" className="px-2.5 py-1.5" />
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {editableSuggestions.map((s, idx) => (
-                    <tr key={`${s.source_path}-${idx}`} className={s.included ? '' : 'opacity-50'}>
-                      <td className="px-2.5 py-1.5 align-top">
-                        <input
-                          type="checkbox"
-                          checked={s.included}
-                          onChange={(e) => updateSuggestion(idx, {included: e.target.checked})}
-                          className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-indigo-700"
-                        />
-                      </td>
-                      <td className="px-2.5 py-1.5 align-top">
-                        <div className="font-mono font-semibold text-slate-900">{s.source_path}</div>
-                        {s.sample_value && (
-                          <div
-                            className="mt-0.5 max-w-[190px] truncate font-mono text-[10px] text-slate-500"
-                            title={s.sample_value}
+                  {smartMapperTable.sortedRows.map((s) => (
+                    <tr key={`${s.source_path}-${s.origIdx}`} className={s.included ? '' : 'opacity-50'}>
+                      {smartMapperTable.isColumnVisible('included') && (
+                        <td className="px-2.5 py-1.5 align-top">
+                          <input
+                            type="checkbox"
+                            checked={s.included}
+                            onChange={(e) => updateSuggestion(s.origIdx, {included: e.target.checked})}
+                            className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-indigo-700"
+                          />
+                        </td>
+                      )}
+                      {smartMapperTable.isColumnVisible('source_path') && (
+                        <td className="px-2.5 py-1.5 align-top">
+                          <div className="font-mono font-semibold text-slate-900">{s.source_path}</div>
+                          {s.sample_value && (
+                            <div
+                              className="mt-0.5 max-w-[190px] truncate font-mono text-[10px] text-slate-500"
+                              title={s.sample_value}
+                            >
+                              {s.sample_value}
+                            </div>
+                          )}
+                        </td>
+                      )}
+                      {smartMapperTable.isColumnVisible('target_column') && (
+                        <td className="px-2.5 py-1.5 align-top">
+                          <select
+                            value={s.target_column}
+                            onChange={(e) => updateSuggestion(s.origIdx, {target_column: e.target.value})}
+                            className="w-full min-w-[115px] rounded border border-slate-200 bg-white px-2 py-1 font-mono text-[11px] text-slate-900"
                           >
-                            {s.sample_value}
+                            {columns.map((c) => (
+                              <option key={c.col_name} value={c.col_name}>
+                                {c.col_name} ({c.sql_type})
+                              </option>
+                            ))}
+                          </select>
+                          {s.target_table && (
+                            <div
+                              className="mt-1 flex flex-wrap items-center gap-1 font-mono text-[10px] text-indigo-700"
+                              title={[
+                                s.rule_id && `Reguła: ${s.rule_id}`,
+                                s.null_policy && `NULL: ${s.null_policy}`,
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            >
+                              <span>
+                                {s.target_table}.{s.target_column}
+                              </span>
+                              {s.entity_type ? (
+                                <span className="rounded bg-indigo-50 px-1 text-indigo-800">{s.entity_type}</span>
+                              ) : null}
+                              {s.verification_status === 'unverified_catalog' ? (
+                                <span className="rounded bg-amber-100 px-1 text-amber-800">unverified</span>
+                              ) : null}
+                            </div>
+                          )}
+                        </td>
+                      )}
+                      {smartMapperTable.isColumnVisible('transform') && (
+                        <td className="px-2.5 py-1.5 align-top">
+                          <select
+                            value={s.transform}
+                            onChange={(e) => updateSuggestion(s.origIdx, {transform: e.target.value})}
+                            className="rounded border border-slate-200 bg-white px-2 py-1 font-mono text-[11px] text-slate-800"
+                          >
+                            {TRANSFORM_OPTIONS.map((t) => (
+                              <option key={t} value={t}>
+                                {t}
+                              </option>
+                            ))}
+                          </select>
+                        </td>
+                      )}
+                      {smartMapperTable.isColumnVisible('confidence') && (
+                        <td className="px-2.5 py-1.5 align-top">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={`font-mono font-semibold tabular-nums ${
+                                s.confidence >= 85
+                                  ? 'text-emerald-700'
+                                  : s.confidence >= 60
+                                    ? 'text-amber-700'
+                                    : 'text-slate-600'
+                              }`}
+                            >
+                              {s.confidence}%
+                            </span>
+                            <span className="text-slate-600">{s.reason}</span>
                           </div>
-                        )}
-                      </td>
-                      <td className="px-2.5 py-1.5 align-top">
-                        <select
-                          value={s.target_column}
-                          onChange={(e) => updateSuggestion(idx, {target_column: e.target.value})}
-                          className="w-full min-w-[115px] rounded border border-slate-200 bg-white px-2 py-1 font-mono text-[11px] text-slate-900"
-                        >
-                          {columns.map((c) => (
-                            <option key={c.col_name} value={c.col_name}>
-                              {c.col_name} ({c.sql_type})
-                            </option>
-                          ))}
-                        </select>
-                      </td>
-                      <td className="px-2.5 py-1.5 align-top">
-                        <select
-                          value={s.transform}
-                          onChange={(e) => updateSuggestion(idx, {transform: e.target.value})}
-                          className="rounded border border-slate-200 bg-white px-2 py-1 font-mono text-[11px] text-slate-800"
-                        >
-                          {TRANSFORM_OPTIONS.map((t) => (
-                            <option key={t} value={t}>
-                              {t}
-                            </option>
-                          ))}
-                        </select>
-                      </td>
-                      <td className="px-2.5 py-1.5 align-top">
-                        <div className="flex items-center gap-1.5">
-                          <span
-                            className={`font-mono font-semibold tabular-nums ${
-                              s.confidence >= 85
-                                ? 'text-emerald-700'
-                                : s.confidence >= 60
-                                  ? 'text-amber-700'
-                                  : 'text-slate-600'
-                            }`}
-                          >
-                            {s.confidence}%
-                          </span>
-                          <span className="text-slate-600">{s.reason}</span>
-                        </div>
-                      </td>
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>

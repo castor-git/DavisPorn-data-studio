@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Copy,
   ExternalLink,
+  FileDown,
   Film,
   Globe,
   Radio,
@@ -15,9 +16,12 @@ import {
   Video,
   WifiOff,
 } from 'lucide-react';
-import {FormEvent, useCallback, useEffect, useState} from 'react';
+import {FormEvent, useCallback, useEffect, useMemo, useState} from 'react';
 import {apiFetch, safeExternalUrl} from '../api';
 import {ModelProfileDto, ModelSummaryDto} from '../types';
+import {downloadModelProfilePdf} from '../utils/modelProfilePdf';
+import {type SmartColumnDef, useSmartTable} from '../utils/useSmartTable';
+import {SmartTableColumnsButton, SmartTableTh} from './common/SmartTableControls';
 
 interface ModelsDirectoryProps {
   initialSlug?: string | null;
@@ -111,6 +115,23 @@ export function ModelsDirectory({initialSlug, onSelectSlug, onGoToImport, onNoti
   const [profile, setProfile] = useState<ModelProfileDto | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
   const [copiedSlug, setCopiedSlug] = useState(false);
+
+  const modelItemColumns = useMemo<SmartColumnDef<Record<string, unknown>>[]>(
+    () => [
+      {key: 'external_id', label: 'ID rekordu', defaultWidth: 140},
+      {key: 'title', label: 'Tytuł / opis pokoju', defaultWidth: 320},
+      {key: 'api_status', label: 'Status', defaultWidth: 110},
+      {key: 'views', label: 'Wyświetlenia', defaultWidth: 120, align: 'right'},
+      {key: 'link', label: 'Link', defaultWidth: 100, align: 'right', sortable: false},
+    ],
+    [],
+  );
+
+  const modelItemsTable = useSmartTable({
+    tableId: 'models_directory_items',
+    columns: modelItemColumns,
+    rows: profile?.items ?? [],
+  });
 
   useEffect(() => {
     if (initialSlug && initialSlug !== activeSlug) {
@@ -246,6 +267,23 @@ export function ModelsDirectory({initialSlug, onSelectSlug, onGoToImport, onNoti
               Publiczna strona SEO
               <ExternalLink className="h-3 w-3" />
             </a>
+            <button
+              type="button"
+              disabled={!profile}
+              onClick={() => {
+                if (!profile) return;
+                try {
+                  const filename = downloadModelProfilePdf(profile);
+                  onNotify(`Pobrano profil PDF: ${filename}`, 'ok');
+                } catch (err) {
+                  onNotify((err as Error).message || 'Nie udało się wygenerować pliku PDF.', 'err');
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+            >
+              <FileDown className="h-3.5 w-3.5 text-rose-600" />
+              Pobierz profil PDF
+            </button>
             <button
               type="button"
               onClick={() => void copySubpageLink(activeSlug)}
@@ -463,72 +501,83 @@ export function ModelsDirectory({initialSlug, onSelectSlug, onGoToImport, onNoti
 
             {/* Aggregated Items Table */}
             <section className="rounded-lg border border-slate-200 bg-white">
-              <div className="border-b border-slate-200 px-4 py-3.5 sm:px-5">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3.5 sm:px-5">
                 <h2 className="text-sm font-semibold text-slate-900 tabular-nums">
                   Powiązane rekordy i źródła ({profile.items.length})
                 </h2>
+                <SmartTableColumnsButton table={modelItemsTable} compact />
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full border-collapse text-left text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                      <th className="px-4 py-2.5 font-medium">ID rekordu</th>
-                      <th className="px-4 py-2.5 font-medium">Tytuł / opis pokoju</th>
-                      <th className="px-4 py-2.5 font-medium">Status</th>
-                      <th className="px-4 py-2.5 text-right font-medium">Wyświetlenia</th>
-                      <th className="px-4 py-2.5 text-right font-medium">Link</th>
+                      <SmartTableTh table={modelItemsTable} colKey="external_id" className="px-4" />
+                      <SmartTableTh table={modelItemsTable} colKey="title" className="px-4" />
+                      <SmartTableTh table={modelItemsTable} colKey="api_status" className="px-4" />
+                      <SmartTableTh table={modelItemsTable} colKey="views" className="px-4" />
+                      <SmartTableTh table={modelItemsTable} colKey="link" className="px-4" />
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200">
-                    {profile.items.map((item, idx) => {
+                    {modelItemsTable.sortedRows.map((item, idx) => {
                       const extId = String(item.external_id || idx);
                       const safeItemUrl = safeExternalUrl(item.url);
                       const itemStatus = String(item.api_status || 'active');
                       return (
-                        <tr key={extId} className="hover:bg-slate-50/70">
-                          <td className="px-4 py-2.5 font-mono text-[11px] text-slate-600 whitespace-nowrap">
-                            {extId}
-                          </td>
-                          <td className="px-4 py-2.5 max-w-[320px] truncate font-medium text-slate-900">
-                            {String(item.title || '—')}
-                          </td>
-                          <td className="px-4 py-2.5 whitespace-nowrap">
-                            <span
-                              className={`font-medium ${
-                                itemStatus === 'removed'
-                                  ? 'text-rose-700'
-                                  : itemStatus === 'offline'
-                                    ? 'text-sky-700'
-                                    : 'text-emerald-700'
-                              }`}
-                            >
-                              {itemStatus === 'removed'
-                                ? 'Usunięte'
-                                : itemStatus === 'offline'
-                                  ? 'Offline'
-                                  : 'Aktywne'}
-                            </span>
-                          </td>
-                          <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-700">
-                            {item.views !== null && item.views !== undefined
-                              ? Number(item.views).toLocaleString('pl-PL')
-                              : '—'}
-                          </td>
-                          <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                            {safeItemUrl ? (
-                              <a
-                                href={safeItemUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 font-medium text-blue-600 hover:text-blue-800"
+                        <tr key={`${extId}-${idx}`} className="hover:bg-slate-50/70">
+                          {modelItemsTable.isColumnVisible('external_id') && (
+                            <td className="px-4 py-2.5 font-mono text-[11px] text-slate-600 whitespace-nowrap">
+                              {extId}
+                            </td>
+                          )}
+                          {modelItemsTable.isColumnVisible('title') && (
+                            <td className="px-4 py-2.5 max-w-[320px] truncate font-medium text-slate-900">
+                              {String(item.title || '—')}
+                            </td>
+                          )}
+                          {modelItemsTable.isColumnVisible('api_status') && (
+                            <td className="px-4 py-2.5 whitespace-nowrap">
+                              <span
+                                className={`font-medium ${
+                                  itemStatus === 'removed'
+                                    ? 'text-rose-700'
+                                    : itemStatus === 'offline'
+                                      ? 'text-sky-700'
+                                      : 'text-emerald-700'
+                                }`}
                               >
-                                Otwórz
-                                <ExternalLink className="h-3 w-3" />
-                              </a>
-                            ) : (
-                              '—'
-                            )}
-                          </td>
+                                {itemStatus === 'removed'
+                                  ? 'Usunięte'
+                                  : itemStatus === 'offline'
+                                    ? 'Offline'
+                                    : 'Aktywne'}
+                              </span>
+                            </td>
+                          )}
+                          {modelItemsTable.isColumnVisible('views') && (
+                            <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-700">
+                              {item.views !== null && item.views !== undefined
+                                ? Number(item.views).toLocaleString('pl-PL')
+                                : '—'}
+                            </td>
+                          )}
+                          {modelItemsTable.isColumnVisible('link') && (
+                            <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                              {safeItemUrl ? (
+                                <a
+                                  href={safeItemUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 font-medium text-blue-600 hover:text-blue-800"
+                                >
+                                  Otwórz
+                                  <ExternalLink className="h-3 w-3" />
+                                </a>
+                              ) : (
+                                '—'
+                              )}
+                            </td>
+                          )}
                         </tr>
                       );
                     })}

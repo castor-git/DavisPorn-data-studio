@@ -53,6 +53,10 @@ export function splitCsvRow(line: string, separator: string): string[] {
       continue;
     }
     if (!inQuotes && ch === separator) {
+      if (separator === ';' && /&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]{1,10})$/.test(current)) {
+        current += ch;
+        continue;
+      }
       cells.push(current.trim());
       current = '';
       continue;
@@ -66,6 +70,7 @@ export function splitCsvRow(line: string, separator: string): string[] {
 function countUnquotedDelimiter(line: string, sep: string): number {
   let count = 0;
   let inQuotes = false;
+  let current = '';
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     if (ch === '"') {
@@ -77,8 +82,15 @@ function countUnquotedDelimiter(line: string, sep: string): number {
       continue;
     }
     if (!inQuotes && ch === sep) {
+      if (sep === ';' && /&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]{1,10})$/.test(current)) {
+        current += ch;
+        continue;
+      }
       count += 1;
+      current = '';
+      continue;
     }
+    current += ch;
   }
   return count;
 }
@@ -88,10 +100,15 @@ export function detectCsvDelimiter(sampleLines: string[], requestedSep?: string 
   if (trimmedReq && trimmedReq.toLowerCase() !== 'auto') {
     return normalizeCsvSeparator(trimmedReq);
   }
-  const nonEmpty = sampleLines.map((l) => l.trim()).filter(Boolean).slice(0, 10);
+  const nonEmpty = sampleLines.map((l) => l.replace(/^\uFEFF/, '').trim()).filter(Boolean).slice(0, 10);
   if (!nonEmpty.length) return ',';
 
-  const candidates = ['|', ';', '\t', ','];
+  const headerMatch = /^#?(?:id|vid|video_id|title|tl)\s*([;,\t|])/i.exec(nonEmpty[0]);
+  if (headerMatch) {
+    return headerMatch[1];
+  }
+
+  const candidates = [';', '|', '\t', ','];
   let bestSep = ',';
   let bestScore = -1;
 
@@ -127,7 +144,7 @@ export function isEpornerPipe9HeaderOrRow(firstLine: string, sep: string): boole
 }
 
 function sanitizeHeaderName(raw: string, index: number): string {
-  const cleaned = raw.replace(/^\uFEFF/, '').trim();
+  const cleaned = raw.replace(/^\uFEFF/, '').replace(/^#+/, '').trim();
   return cleaned || `col_${index + 1}`;
 }
 
@@ -171,6 +188,7 @@ function mapEpornerPipe9Line(line: string): Record<string, unknown> | null {
     is_hd: isHd,
     models: modelsList.join(', '),
     models_list: modelsList,
+    source_site: 'eporner.com',
   };
 }
 

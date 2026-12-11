@@ -14,7 +14,12 @@ import {getStudioSettings} from '../src/db/platformRepo.ts';
 import type {DedupClusterDto, DedupClusterItemDto, HealthCheckPreviewRowDto} from '../src/types.ts';
 import {dispatchAlertNotification} from './alertNotifier.ts';
 import {settings} from './config.ts';
-import {generateBatchImageBuffer, ocrThumbnailWithGemini} from './geminiService.ts';
+import {
+  generateBatchImageBuffer,
+  isFatalGeminiQuotaOrAuthError,
+  normalizeGeminiError,
+  ocrThumbnailWithGemini,
+} from './geminiService.ts';
 import {
   type GifRenderOptions,
   renderGifFromVideoFile,
@@ -552,6 +557,9 @@ export async function previewThumbnailOcr(userUid: string, config: ThumbnailOcrC
         secondary_next_value: res.secondaryNextValue,
       });
     } catch (err) {
+      if (isFatalGeminiQuotaOrAuthError(err)) {
+        throw normalizeGeminiError(err);
+      }
       previewRows.push({
         external_id: String(row.external_id || ''),
         title: String(row.title || '—'),
@@ -560,7 +568,7 @@ export async function previewThumbnailOcr(userUid: string, config: ThumbnailOcrC
         matched_terms: [],
         current_value: String(row[targetCol] || ''),
         next_value: null,
-        error: (err as Error).message,
+        error: normalizeGeminiError(err).message,
       });
     }
   }
@@ -627,80 +635,85 @@ export async function enqueueThumbnailOcr(userUid: string, config: ThumbnailOcrC
       const reportEntries: Array<Record<string, unknown>> = [];
       const undoEntries: UndoRecordEntry[] = [];
 
-      for (let i = 0; i < rows.length; i++) {
-        if (ctx.isCancelled()) break;
-        const row = rows[i];
-        const extId = String(row.external_id || '');
-        ctx.state.fetched_count += 1;
+      try {
+        for (let i = 0; i < rows.length; i++) {
+          if (ctx.isCancelled()) break;
+          const row = rows[i];
+          const extId = String(row.external_id || '');
+          ctx.state.fetched_count += 1;
 
-        try {
-          const res = await runSingleThumbnailOcr(
-            row,
-            primaryEntries,
-            safeTargetCol,
-            config.fillMode,
-            config.flexibleMatch,
-            ctx.abortSignal,
-            safeSecondaryCol || undefined,
-            secondaryEntries,
-          );
+          try {
+            const res = await runSingleThumbnailOcr(
+              row,
+              primaryEntries,
+              safeTargetCol,
+              config.fillMode,
+              config.flexibleMatch,
+              ctx.abortSignal,
+              safeSecondaryCol || undefined,
+              secondaryEntries,
+            );
 
-          const fieldsPatch: Record<string, unknown> = {};
-          const prevFields: Record<string, unknown> = {};
-          if (res.nextValue) {
-            fieldsPatch[safeTargetCol] = res.nextValue;
-            prevFields[safeTargetCol] = row[safeTargetCol] ?? null;
-          }
-          if (safeSecondaryCol && res.secondaryNextValue) {
-            fieldsPatch[safeSecondaryCol] = res.secondaryNextValue;
-            prevFields[safeSecondaryCol] = row[safeSecondaryCol] ?? null;
-          }
+            const fieldsPatch: Record<string, unknown> = {};
+            const prevFields: Record<string, unknown> = {};
+            if (res.nextValue) {
+              fieldsPatch[safeTargetCol] = res.nextValue;
+              prevFields[safeTargetCol] = row[safeTargetCol] ?? null;
+            }
+            if (safeSecondaryCol && res.secondaryNextValue) {
+              fieldsPatch[safeSecondaryCol] = res.secondaryNextValue;
+              prevFields[safeSecondaryCol] = row[safeSecondaryCol] ?? null;
+            }
 
-          if (Object.keys(fieldsPatch).length > 0) {
-            undoEntries.push({externalId: extId, fields: prevFields});
-            await updateVideoFieldsBatch(userUid, [{externalId: extId, fields: fieldsPatch}]);
-            ctx.state.updated_count += 1;
-          } else {
+            if (Object.keys(fieldsPatch).length > 0) {
+              undoEntries.push({externalId: extId, fields: prevFields});
+              await updateVideoFieldsBatch(userUid, [{externalId: extId, fields: fieldsPatch}]);
+              ctx.state.updated_count += 1;
+            } else {
+              ctx.state.skipped_count += 1;
+            }
+
+            reportEntries.push({
+              external_id: extId,
+              title: row.title,
+              thumb_url: row.thumb_url,
+              detected_texts: res.detectedTexts,
+              matched_terms: res.matchedTerms,
+              assigned_value: res.nextValue,
+              ...(safeSecondaryCol
+                ? {
+                    secondary_matched_terms: res.secondaryMatchedTerms,
+                    secondary_assigned_value: res.secondaryNextValue,
+                  }
+                : {}),
+            });
+          } catch (err) {
+            if (isFatalGeminiQuotaOrAuthError(err)) {
+              throw normalizeGeminiError(err);
+            }
             ctx.state.skipped_count += 1;
+            reportEntries.push({
+              external_id: extId,
+              thumb_url: row.thumb_url,
+              error: normalizeGeminiError(err).message,
+            });
           }
 
-          reportEntries.push({
-            external_id: extId,
-            title: row.title,
-            thumb_url: row.thumb_url,
-            detected_texts: res.detectedTexts,
-            matched_terms: res.matchedTerms,
-            assigned_value: res.nextValue,
-            ...(safeSecondaryCol
-              ? {
-                  secondary_matched_terms: res.secondaryMatchedTerms,
-                  secondary_assigned_value: res.secondaryNextValue,
-                }
-              : {}),
-          });
-        } catch (err) {
-          ctx.state.skipped_count += 1;
-          reportEntries.push({
-            external_id: extId,
-            thumb_url: row.thumb_url,
-            error: (err as Error).message,
-          });
+          ctx.state.pages_processed = i + 1;
+          await ctx.syncProgress();
+          await sleep(150);
+        }
+      } finally {
+        if (undoEntries.length > 0) {
+          saveUndoSnapshot(userUid, ctx.jobId, modeLabel, undoEntries);
         }
 
-        ctx.state.pages_processed = i + 1;
-        await ctx.syncProgress();
-        await sleep(150);
-      }
-
-      if (undoEntries.length > 0) {
-        saveUndoSnapshot(userUid, ctx.jobId, modeLabel, undoEntries);
-      }
-
-      if (!ctx.isCancelled() && reportEntries.length > 0) {
-        const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 15);
-        const filename = `eporner_ocr_${safeTargetCol}_${ts}_${ctx.jobId}.json`;
-        fs.writeFileSync(path.join(settings.exportsDir, filename), JSON.stringify(reportEntries, null, 2), 'utf-8');
-        ctx.state.output_file = filename;
+        if (!ctx.isCancelled() && reportEntries.length > 0) {
+          const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 15);
+          const filename = `eporner_ocr_${safeTargetCol}_${ts}_${ctx.jobId}.json`;
+          fs.writeFileSync(path.join(settings.exportsDir, filename), JSON.stringify(reportEntries, null, 2), 'utf-8');
+          ctx.state.output_file = filename;
+        }
       }
     },
   });
@@ -869,6 +882,9 @@ export async function analyzeThumbnailUrlsOcr(
         matched_record: target.matched_record,
       });
     } catch (err) {
+      if (isFatalGeminiQuotaOrAuthError(err)) {
+        throw normalizeGeminiError(err);
+      }
       results.push({
         url: target.url,
         detected_texts: [],
@@ -877,7 +893,7 @@ export async function analyzeThumbnailUrlsOcr(
         channel_matched_terms: [],
         suggested_channel: '',
         matched_record: target.matched_record,
-        error: (err as Error).message,
+        error: normalizeGeminiError(err).message,
       });
     }
   }
@@ -1036,57 +1052,68 @@ export async function enqueueBatchImageGeneration(userUid: string, config: Batch
       const zipEntries: ZipEntryInput[] = [];
       const manifest: Array<Record<string, unknown>> = [];
 
-      for (let i = 0; i < items.length; i++) {
-        if (ctx.isCancelled()) break;
-        const item = items[i];
-        ctx.state.fetched_count += 1;
+      try {
+        for (let i = 0; i < items.length; i++) {
+          if (ctx.isCancelled()) break;
+          const item = items[i];
+          ctx.state.fetched_count += 1;
 
-        try {
-          let sourceImage: {data: string; mimeType: string} | null = null;
-          if (config.useSourceThumb && item.thumbUrl) {
-            const thumb = await fetchSafeThumbnail(item.thumbUrl, ctx.abortSignal);
-            sourceImage = {data: thumb.buffer.toString('base64'), mimeType: thumb.mimeType};
+          try {
+            let sourceImage: {data: string; mimeType: string} | null = null;
+            if (config.useSourceThumb && item.thumbUrl) {
+              const thumb = await fetchSafeThumbnail(item.thumbUrl, ctx.abortSignal);
+              sourceImage = {data: thumb.buffer.toString('base64'), mimeType: thumb.mimeType};
+            }
+
+            const img = await generateBatchImageBuffer({
+              model: config.model,
+              prompt: item.prompt,
+              aspectRatio: config.aspectRatio || '16:9',
+              imageSize: config.imageSize,
+              sourceImage,
+            });
+            const safeId = item.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
+            const entryName = `${String(i + 1).padStart(3, '0')}_${safeId}.${img.ext}`;
+            zipEntries.push({name: entryName, data: img.buffer});
+            manifest.push({index: i + 1, id: item.id, file: entryName, prompt: item.prompt, status: 'ok'});
+            ctx.state.inserted_count += 1;
+
+            if (targetCol && item.externalId) {
+              await updateVideoFieldsBatch(userUid, [
+                {externalId: item.externalId, fields: {[targetCol]: entryName}},
+              ]);
+              ctx.state.updated_count += 1;
+            }
+          } catch (err) {
+            if (isFatalGeminiQuotaOrAuthError(err)) {
+              throw normalizeGeminiError(err);
+            }
+            ctx.state.skipped_count += 1;
+            manifest.push({
+              index: i + 1,
+              id: item.id,
+              prompt: item.prompt,
+              status: 'error',
+              error: normalizeGeminiError(err).message,
+            });
           }
 
-          const img = await generateBatchImageBuffer({
-            model: config.model,
-            prompt: item.prompt,
-            aspectRatio: config.aspectRatio || '16:9',
-            imageSize: config.imageSize,
-            sourceImage,
-          });
-          const safeId = item.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
-          const entryName = `${String(i + 1).padStart(3, '0')}_${safeId}.${img.ext}`;
-          zipEntries.push({name: entryName, data: img.buffer});
-          manifest.push({index: i + 1, id: item.id, file: entryName, prompt: item.prompt, status: 'ok'});
-          ctx.state.inserted_count += 1;
-
-          if (targetCol && item.externalId) {
-            await updateVideoFieldsBatch(userUid, [
-              {externalId: item.externalId, fields: {[targetCol]: entryName}},
-            ]);
-            ctx.state.updated_count += 1;
-          }
-        } catch (err) {
-          ctx.state.skipped_count += 1;
-          manifest.push({index: i + 1, id: item.id, prompt: item.prompt, status: 'error', error: (err as Error).message});
+          ctx.state.pages_processed = i + 1;
+          await ctx.syncProgress();
+          await sleep(250);
         }
-
-        ctx.state.pages_processed = i + 1;
-        await ctx.syncProgress();
-        await sleep(250);
-      }
-
-      if (zipEntries.length > 0) {
-        zipEntries.push({
-          name: 'manifest.json',
-          data: Buffer.from(JSON.stringify(manifest, null, 2), 'utf-8'),
-        });
-        const zipBuf = createZipBuffer(zipEntries);
-        const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 15);
-        const filename = `eporner_images_${ts}_${ctx.jobId}.zip`;
-        fs.writeFileSync(path.join(settings.exportsDir, filename), zipBuf);
-        ctx.state.output_file = filename;
+      } finally {
+        if (zipEntries.length > 0) {
+          zipEntries.push({
+            name: 'manifest.json',
+            data: Buffer.from(JSON.stringify(manifest, null, 2), 'utf-8'),
+          });
+          const zipBuf = createZipBuffer(zipEntries);
+          const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 15);
+          const filename = `eporner_images_${ts}_${ctx.jobId}.zip`;
+          fs.writeFileSync(path.join(settings.exportsDir, filename), zipBuf);
+          ctx.state.output_file = filename;
+        }
       }
     },
   });

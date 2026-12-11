@@ -6,10 +6,13 @@ import type {
   DailyImportRatePointDto,
   FeedConnectionHealthItemDto,
   FeedsSummaryDto,
+  MappingEffectivenessDayDto,
 } from '../src/types';
 import {
   buildActiveFeedsBreakdown,
   buildDailyRateChartSeries,
+  buildJobsPerformanceLast7Days,
+  buildMappingEffectivenessLast30Days,
   buildSourceVolumeSeries,
   buildVideoDistributionData,
   calculateDailyImportSummary,
@@ -303,5 +306,131 @@ describe('Feed connection health monitor & toast alert detection', () => {
     expect(relapsed.alerts).toHaveLength(1);
     expect(relapsed.alerts[0].feedId).toBe('schedule:2');
   });
-});
 
+  it('aggregates /api/jobs records across the exact last 7 calendar days for Podsumowanie wydajności', () => {
+    const perf = buildJobsPerformanceLast7Days(
+      [
+        {
+          status: 'completed',
+          inserted_count: 100,
+          updated_count: 20,
+          fetched_count: 130,
+          started_at: '2026-12-07T08:00:00.000Z',
+          finished_at: '2026-12-07T08:05:00.000Z',
+        },
+        {
+          status: 'completed',
+          inserted_count: 50,
+          updated_count: 10,
+          fetched_count: 70,
+          started_at: '2026-12-07T10:00:00.000Z',
+          finished_at: '2026-12-07T10:02:00.000Z',
+        },
+        {
+          status: 'failed',
+          inserted_count: 15,
+          updated_count: 0,
+          fetched_count: 40,
+          started_at: '2026-12-05T12:00:00.000Z',
+          finished_at: '2026-12-05T12:01:00.000Z',
+        },
+        // Older than 7-day window (2026-12-01..2026-12-07) -> must be excluded
+        {
+          status: 'completed',
+          inserted_count: 999,
+          updated_count: 0,
+          fetched_count: 999,
+          started_at: '2026-11-30T23:59:00.000Z',
+          finished_at: '2026-11-30T23:59:30.000Z',
+        },
+      ],
+      '2026-12-07T12:00:00.000Z',
+    );
+
+    expect(perf.series).toHaveLength(7);
+    expect(perf.series[0].date).toBe('2026-12-01');
+    expect(perf.series[6].date).toBe('2026-12-07');
+    expect(perf.series[6].inserted).toBe(150);
+    expect(perf.series[6].updated).toBe(30);
+    expect(perf.series[6].importedTotal).toBe(180);
+    expect(perf.series[6].jobsCount).toBe(2);
+    expect(perf.series[4].date).toBe('2026-12-05');
+    expect(perf.series[4].failedJobs).toBe(1);
+    expect(perf.totalImported).toBe(195);
+    expect(perf.totalJobs).toBe(3);
+    expect(perf.completedJobs).toBe(2);
+    expect(perf.failedJobs).toBe(1);
+    expect(perf.peakDayCount).toBe(180);
+    expect(perf.peakDate).toBe('2026-12-07');
+  });
+
+  it('builds 30-day Skuteczność Mapowania series comparing valid records to mapping errors', () => {
+    const start = Date.UTC(2026, 10, 8); // 2026-11-08 -> 30 days through 2026-12-07
+    const points: MappingEffectivenessDayDto[] = Array.from({length: 30}, (_, idx) => ({
+      date: new Date(start + idx * 86_400_000).toISOString().slice(0, 10),
+      valid_count: idx === 29 ? 900 : 0,
+      error_count: idx === 29 ? 100 : 0,
+      skipped_count: idx === 29 ? 80 : 0,
+      rejection_errors: idx === 29 ? 20 : 0,
+      failed_jobs_count: 0,
+    }));
+    points[10] = {
+      date: points[10].date,
+      valid_count: 450,
+      error_count: 50,
+      skipped_count: 50,
+      rejection_errors: 0,
+      failed_jobs_count: 1,
+    };
+
+    const summary = buildMappingEffectivenessLast30Days(points, null, '2026-12-07T12:00:00.000Z');
+    expect(summary.series).toHaveLength(30);
+    expect(summary.hasData).toBe(true);
+    expect(summary.activeDaysCount).toBe(2);
+    expect(summary.totalValid).toBe(1350);
+    expect(summary.totalErrors).toBe(150);
+    expect(summary.totalEvaluated).toBe(1500);
+    expect(summary.overallEffectivenessPct).toBe(90);
+    expect(summary.series[29].shortDate).toBe('07.12');
+    expect(summary.series[29].effectivenessPct).toBe(90);
+    expect(summary.series[0].effectivenessPct).toBeNull();
+  });
+
+  it('falls back to daily_30d and handles empty mapping effectiveness data safely', () => {
+    const fallback: DailyImportRatePointDto[] = [
+      {date: '2026-12-06', inserted: 180, updated: 20, skipped: 50, fetched: 250, added_videos: 180, jobs_count: 1},
+    ];
+    const fromFallback = buildMappingEffectivenessLast30Days(null, fallback, '2026-12-07T12:00:00.000Z');
+    expect(fromFallback.series).toHaveLength(30);
+    expect(fromFallback.totalValid).toBe(200);
+    expect(fromFallback.totalErrors).toBe(50);
+    expect(fromFallback.overallEffectivenessPct).toBe(80);
+
+    const empty = buildMappingEffectivenessLast30Days([], [], '2026-12-07T12:00:00.000Z');
+    expect(empty.series).toHaveLength(30);
+    expect(empty.hasData).toBe(false);
+    expect(empty.overallEffectivenessPct).toBe(100);
+  });
+
+  it('rejects hanging apiFetch requests with a clean Polish timeout error when timeoutMs expires', async () => {
+    const {apiFetch} = await import('../src/api');
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = ((_url: unknown, init?: RequestInit) => {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => reject(Object.assign(new Error('Aborted'), {name: 'AbortError'})),
+          {once: true},
+        );
+      });
+    }) as typeof fetch;
+
+    try {
+      await expect(apiFetch('/api/analytics/dashboard?days=30', {timeoutMs: 30})).rejects.toThrow(
+        /Przekroczono limit czasu odpowiedzi serwera/,
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});

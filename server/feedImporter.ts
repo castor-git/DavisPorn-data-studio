@@ -7,7 +7,14 @@ import {pipeline} from 'stream/promises';
 import zlib from 'zlib';
 import sax from 'sax';
 import yauzl from 'yauzl';
-import {ProxyAgent} from 'undici';
+import {Agent, fetch as undiciFetch, ProxyAgent} from 'undici';
+
+const feedStreamDispatcher = new Agent({
+  connectTimeout: 60_000,
+  headersTimeout: 300_000,
+  bodyTimeout: 0, // Uncapped body timeout for multi-million row streams (e.g. XVideos ~3M+ records)
+  keepAliveTimeout: 30_000,
+});
 import {
   applyRemovalBatchPg,
   checkExistsInDb,
@@ -51,6 +58,11 @@ import {
   normalizeMinQuality,
 } from '../shared/qualityFilter.ts';
 import {isXvideosFeedUrl} from '../shared/xvideosFeeds.ts';
+import {
+  buildXhamsterBatchUrlsForMaxRecords,
+  ensureXhamsterUrlHasOptimalCnt,
+  sanitizeXhamsterExportUrl,
+} from '../shared/xhamsterFeeds.ts';
 import {enrichVideosCategoriesAndTagsWithGemini} from './geminiService.ts';
 import {
   type BongacamsDictBundle,
@@ -86,6 +98,8 @@ import {
   StreamingChecksumTracker,
 } from './contentChecksum.ts';
 import {iterSmartCsvFeed} from './csvSmartParser.ts';
+import {detectSourceImposedLimit} from '../shared/sourceLimits.ts';
+import {apiTelemetry} from './apiTelemetryService.ts';
 import {settings} from './config.ts';
 import {exportRowsToBytes, mapRecord, USER_AGENT} from './importer.ts';
 import {resolveConfinedPath, validateExternalFeedUrl} from './security.ts';
@@ -108,6 +122,11 @@ export function buildFeedRequestHeaders(
       headers['Accept-Language'] = 'en-US,en;q=0.9';
       headers.Referer = 'https://www.pornhub.com/webmasters';
       headers.Cookie = 'accessAgeDisclaimerPH=1; age_verified=1; platform=pc; cookieConsent=1';
+    } else if (host === 'xhamster.com' || host.endsWith('.xhamster.com')) {
+      headers['User-Agent'] = PORNHUB_BROWSER_UA;
+      headers.Accept = headers.Accept || 'text/html,application/xhtml+xml,application/xml,text/csv,text/plain,*/*';
+      headers['Accept-Language'] = 'en-US,en;q=0.9';
+      headers.Referer = 'https://partners.xhamster.com/';
     }
   } catch {
     // keep default headers
@@ -206,33 +225,123 @@ export async function discoverEpornerFeeds(): Promise<DiscoveredFeed[]> {
   }
 }
 
+export function buildXhamster502FallbackUrls(parsed: URL): string[] {
+  const host = parsed.hostname.toLowerCase();
+  const pathname = parsed.pathname.toLowerCase();
+  if (!host.includes('xhamster') || !pathname.includes('/export')) return [];
+  const cnt = parsed.searchParams.get('cnt');
+  if (cnt !== '5' && cnt !== '4') return [];
+
+  const fallbacks: string[] = [];
+  const candidates = cnt === '5' ? ['4', '3', '1'] : ['3', '1'];
+  for (const fallbackCnt of candidates) {
+    const candidate = new URL(parsed.toString());
+    candidate.searchParams.set('cnt', fallbackCnt);
+    fallbacks.push(candidate.toString());
+  }
+  return fallbacks;
+}
+
 export async function inspectFeedUrl(rawUrl: string) {
-  const parsed = await validateExternalFeedUrl(rawUrl);
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), settings.apiTimeoutMs);
+  const effectiveInputUrl = rawUrl.toLowerCase().includes('xhamster')
+    ? sanitizeXhamsterExportUrl(rawUrl)
+    : rawUrl;
+  const parsed = await validateExternalFeedUrl(effectiveInputUrl);
   const startedAt = Date.now();
+  const initialFallbacks = buildXhamster502FallbackUrls(parsed);
+
+  const probeOnce = async (target: URL, timeoutMs: number) => {
+    const reqHeaders = buildFeedRequestHeaders(target);
+    const probeController = new AbortController();
+    const probeTimer = setTimeout(() => probeController.abort(), timeoutMs);
+    try {
+      let response = await fetch(target.toString(), {
+        method: 'HEAD',
+        headers: reqHeaders,
+        redirect: 'follow',
+        signal: probeController.signal,
+      });
+      if (
+        response.status === 405 ||
+        response.status === 501 ||
+        (response.status === 502 && target.hostname.includes('xhamster'))
+      ) {
+        await response.body?.cancel().catch(() => {});
+        response = await fetch(target.toString(), {
+          method: 'GET',
+          headers: {...reqHeaders, Range: 'bytes=0-0'},
+          redirect: 'follow',
+          signal: probeController.signal,
+        });
+      }
+      return response;
+    } finally {
+      clearTimeout(probeTimer);
+    }
+  };
 
   try {
-    const reqHeaders = buildFeedRequestHeaders(parsed);
-    let res = await fetch(parsed.toString(), {
-      method: 'HEAD',
-      headers: reqHeaders,
-      redirect: 'follow',
-      signal: controller.signal,
-    });
-    if (res.status === 405 || res.status === 501) {
-      await res.body?.cancel().catch(() => {});
-      res = await fetch(parsed.toString(), {
-        method: 'GET',
-        headers: {...reqHeaders, Range: 'bytes=0-0'},
-        redirect: 'follow',
-        signal: controller.signal,
-      });
+    let activeParsed = parsed;
+    let res: Response | null = null;
+    let primaryTimedOut = false;
+    let fallbackWarning: string | undefined;
+
+    try {
+      const primaryTimeout = initialFallbacks.length > 0 ? Math.min(settings.apiTimeoutMs, 12_000) : settings.apiTimeoutMs;
+      res = await probeOnce(activeParsed, primaryTimeout);
+    } catch (err) {
+      if ((err as Error).name === 'AbortError' && initialFallbacks.length > 0) {
+        primaryTimedOut = true;
+      } else {
+        throw err;
+      }
     }
+
+    if (primaryTimedOut || (res && (res.status === 502 || res.status === 503 || res.status === 504))) {
+      const originalStatus = res?.status ?? 502;
+      for (const fbUrl of initialFallbacks) {
+        if (res) await res.body?.cancel().catch(() => {});
+        const fbParsed = await validateExternalFeedUrl(fbUrl);
+        try {
+          const fbRes = await probeOnce(fbParsed, settings.apiTimeoutMs);
+          res = fbRes;
+          activeParsed = fbParsed;
+          if (fbRes.ok || fbRes.status === 206) {
+            const origCnt = parsed.searchParams.get('cnt') || '5';
+            const usedCnt = fbParsed.searchParams.get('cnt') || 'bezpieczny';
+            fallbackWarning = `Serwer partners.xhamster.com ${
+              primaryTimedOut ? 'przekroczył czas odpowiedzi' : `zwrócił błąd HTTP ${originalStatus}`
+            } dla cnt=${origCnt} — automatycznie zweryfikowano bezpieczny wariant cnt=${usedCnt}.`;
+            break;
+          }
+        } catch (fbErr) {
+          if ((fbErr as Error).name !== 'AbortError') throw fbErr;
+        }
+      }
+    }
+
+    if (!res) {
+      throw new Error(`Timeout połączenia HTTP (${Date.now() - startedAt} ms).`);
+    }
+
     await res.body?.cancel().catch(() => {});
     const latencyMs = Date.now() - startedAt;
+    apiTelemetry.recordEvent({
+      service: 'feed',
+      method: 'HEAD',
+      endpoint: activeParsed.toString(),
+      statusCode: res.status,
+      durationMs: latencyMs,
+      errorCode: res.ok || res.status === 206 ? null : `HTTP_${res.status}`,
+      errorSummary: res.ok || res.status === 206 ? null : `HTTP ${res.status} podczas sprawdzania nagłówków pliku.`,
+    });
 
     if (!res.ok && res.status !== 206) {
+      if (res.status === 404 && activeParsed.hostname.includes('xhamster') && activeParsed.pathname.includes('/api/webmasters')) {
+        throw new Error(
+          `HTTP 404 (${latencyMs} ms): Endpoint ${activeParsed.toString()} nie istnieje na xhamster.com (brak publicznego REST API pod tym adresem). Oficjalne zrzuty i feedy partnerskie xHamster pobiera się przez https://partners.xhamster.com/export. Skorzystaj z dedykowanego panelu xHamster Partners.`,
+        );
+      }
       throw new Error(`HTTP ${res.status} (${latencyMs} ms) podczas sprawdzania nagłówków pliku.`);
     }
 
@@ -240,7 +349,9 @@ export async function inspectFeedUrl(rawUrl: string) {
     const sizeBytes = cl && /^\d+$/.test(cl) ? Number(cl) : null;
 
     return {
-      url: res.url || parsed.toString(),
+      url: res.url || activeParsed.toString(),
+      requested_url: parsed.toString(),
+      fallback_warning: fallbackWarning,
       status_code: res.status,
       last_modified: res.headers.get('last-modified'),
       etag: res.headers.get('etag'),
@@ -255,8 +366,6 @@ export async function inspectFeedUrl(rawUrl: string) {
       throw new Error(`Timeout połączenia HTTP (${latencyMs} ms).`);
     }
     throw err;
-  } finally {
-    clearTimeout(timeout);
   }
 }
 
@@ -354,6 +463,15 @@ export function detectFeedType(sourceName: string, requested = 'auto'): Resolved
   }
   if (low.includes('removed') || low.includes('deleted') || low.includes('removal')) return 'removals';
   if (low.includes('rss') || low.includes('.xml')) return 'rss';
+  if (
+    low.includes('format=json') ||
+    low.includes('.json') ||
+    low.includes('json1') ||
+    low.includes('output=json') ||
+    low.includes('api/v2')
+  ) {
+    return 'kvs_json';
+  }
   return 'csv';
 }
 
@@ -552,7 +670,9 @@ export async function openDecompressedStream(opts: {
   ifModifiedSince?: string | null;
   sniffAutoJson?: boolean;
   _disablePornhubGeoFallback?: boolean;
+  _disableXhamsterFallback?: boolean;
   externalProxyUrl?: string | null;
+  maxRecords?: number | null;
 }): Promise<OpenedStream> {
   const {url, fileToken, compression = 'auto', outerSignal, externalProxyUrl} = opts;
   if (!url && !fileToken) {
@@ -580,7 +700,8 @@ export async function openDecompressedStream(opts: {
     }
 
     let overrideFeedType: ResolvedFeedType | undefined;
-    if (comp === 'plain' && opts.sniffAutoJson && fullPath.toLowerCase().endsWith('.json')) {
+    if (comp === 'plain' && opts.sniffAutoJson) {
+      const lowerPath = fullPath.toLowerCase();
       try {
         const fd = fs.openSync(fullPath, 'r');
         try {
@@ -588,6 +709,7 @@ export async function openDecompressedStream(opts: {
           const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
           const head = buf.subarray(0, bytesRead).toString('utf8').replace(/^\uFEFF/, '').trim();
           if (
+            lowerPath.endsWith('.json') &&
             head.startsWith('{') &&
             /"(?:stars|videos|video|categories|tags|embed|active)"\s*:/.test(head) &&
             (head.includes('star_name') ||
@@ -597,6 +719,15 @@ export async function openDecompressedStream(opts: {
               /"stars"\s*:\s*\[/.test(head))
           ) {
             overrideFeedType = 'pornhub_api';
+          } else if (lowerPath.endsWith('.csv') || lowerPath.endsWith('.txt')) {
+            const firstLine = (head.split(/\r?\n/)[0] || '').toLowerCase();
+            const hasXhHeaders =
+              (firstLine.includes('#id') && (firstLine.includes('#channel') || firstLine.includes('#pornstars') || firstLine.includes('#url_thumb'))) ||
+              (firstLine.includes('vid') && firstLine.includes('tl') && (firstLine.includes('tmb') || firstLine.includes('field-views') || firstLine.includes('chs')));
+            if (hasXhHeaders || head.toLowerCase().includes('xhamster.com/videos/')) {
+              overrideFeedType = 'vod_partner';
+              meta.site_domain = 'xhamster.com';
+            }
           }
         } finally {
           fs.closeSync(fd);
@@ -628,10 +759,22 @@ export async function openDecompressedStream(opts: {
     };
   }
 
-  const parsed = await validateExternalFeedUrl(url || '');
+  let sanitizedUrl =
+    url && url.toLowerCase().includes('xhamster') ? sanitizeXhamsterExportUrl(url) : url || '';
+  if (
+    !opts._disableXhamsterFallback &&
+    sanitizedUrl &&
+    sanitizedUrl.toLowerCase().includes('xhamster') &&
+    sanitizedUrl.toLowerCase().includes('/export')
+  ) {
+    sanitizedUrl = ensureXhamsterUrlHasOptimalCnt(sanitizedUrl, opts.maxRecords);
+  }
+  const parsed = await validateExternalFeedUrl(sanitizedUrl);
   const comp = detectCompression(parsed.pathname, compression);
+  const xhamsterFallbacks = !opts._disableXhamsterFallback ? buildXhamster502FallbackUrls(parsed) : [];
+  const connectTimeoutMs = xhamsterFallbacks.length > 0 ? Math.min(settings.feedTimeoutMs, 30_000) : settings.feedTimeoutMs;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), settings.feedTimeoutMs);
+  const timeout = setTimeout(() => controller.abort(), connectTimeoutMs);
   const onOuterAbort = () => controller.abort();
   outerSignal?.addEventListener('abort', onOuterAbort, {once: true});
 
@@ -641,12 +784,36 @@ export async function openDecompressedStream(opts: {
     if (opts.ifModifiedSince) extraHeaders['If-Modified-Since'] = opts.ifModifiedSince;
     const reqHeaders = buildFeedRequestHeaders(parsed, extraHeaders);
 
-    const dispatcher = externalProxyUrl ? new ProxyAgent(externalProxyUrl) : undefined;
-    const res = await fetch(parsed.toString(), {
-      headers: reqHeaders,
-      redirect: 'follow',
-      signal: controller.signal,
-      ...(dispatcher ? {dispatcher} : {}),
+    const dispatcher = externalProxyUrl
+      ? new ProxyAgent({
+          uri: externalProxyUrl,
+          connectTimeout: 60_000,
+          headersTimeout: 300_000,
+          bodyTimeout: 0,
+        })
+      : feedStreamDispatcher;
+    const fetchStartedAt = Date.now();
+    const isMockedGlobalFetch = typeof (globalThis.fetch as {mock?: unknown})?.mock === 'object';
+    const res = isMockedGlobalFetch
+      ? await globalThis.fetch(parsed.toString(), {
+          headers: reqHeaders,
+          redirect: 'follow',
+          signal: controller.signal,
+        })
+      : await undiciFetch(parsed.toString(), {
+          headers: reqHeaders,
+          redirect: 'follow',
+          signal: controller.signal,
+          dispatcher,
+        });
+    apiTelemetry.recordEvent({
+      service: 'feed',
+      method: 'GET',
+      endpoint: parsed.toString(),
+      statusCode: res.status,
+      durationMs: Date.now() - fetchStartedAt,
+      errorCode: res.ok || res.status === 304 ? null : `HTTP_${res.status}`,
+      errorSummary: res.ok || res.status === 304 ? null : `HTTP ${res.status} podczas pobierania feedu`,
     });
     // Clear initial connection timeout once response headers arrive so large GZ/ZIP streams aren't aborted mid-download
     clearTimeout(timeout);
@@ -668,6 +835,32 @@ export async function openDecompressedStream(opts: {
       };
     }
     if (!res.ok || !res.body) {
+      if (
+        (res.status === 502 || res.status === 503 || res.status === 504) &&
+        !opts._disableXhamsterFallback
+      ) {
+        const fallbacks = buildXhamster502FallbackUrls(parsed);
+        for (const fbUrl of fallbacks) {
+          try {
+            outerSignal?.removeEventListener('abort', onOuterAbort);
+            const fallbackOpened = await openDecompressedStream({
+              ...opts,
+              url: fbUrl,
+              maxRecords: undefined,
+              _disableXhamsterFallback: true,
+            });
+            const origCnt = parsed.searchParams.get('cnt') || '5';
+            const usedCnt = new URL(fbUrl).searchParams.get('cnt') || 'bezpieczny';
+            fallbackOpened.fallbackWarning = `Serwer partners.xhamster.com zwrócił błąd HTTP ${res.status} dla parametru cnt=${origCnt} — automatycznie zastosowano bezpieczny fallback (cnt=${usedCnt}).`;
+            fallbackOpened.meta.requested_url = parsed.toString();
+            fallbackOpened.meta.fallback_source = fbUrl;
+            fallbackOpened.meta.fallback_reason = 'xhamster_cnt5_502_fallback';
+            return fallbackOpened;
+          } catch {
+            // Try next fallback candidate
+          }
+        }
+      }
       let detail = '';
       if (res.body && (res.headers.get('content-type') || '').toLowerCase().includes('json')) {
         try {
@@ -819,7 +1012,9 @@ export async function openDecompressedStream(opts: {
     if (comp === 'gzip') {
       const gunzip = zlib.createGunzip({chunkSize: 256 * 1024});
       nodeBody.pipe(gunzip);
-      nodeBody.on('error', () => gunzip.destroy());
+      nodeBody.on('error', (err) => {
+        gunzip.destroy(err instanceof Error ? err : new Error(String(err || 'Błąd strumienia sieciowego feedu')));
+      });
       return {
         stream: gunzip,
         meta,
@@ -844,6 +1039,27 @@ export async function openDecompressedStream(opts: {
   } catch (err) {
     clearTimeout(timeout);
     outerSignal?.removeEventListener('abort', onOuterAbort);
+    if ((err as Error).name === 'AbortError' && !outerSignal?.aborted && xhamsterFallbacks.length > 0) {
+      for (const fbUrl of xhamsterFallbacks) {
+        try {
+          const fallbackOpened = await openDecompressedStream({
+            ...opts,
+            url: fbUrl,
+            maxRecords: undefined,
+            _disableXhamsterFallback: true,
+          });
+          const origCnt = parsed.searchParams.get('cnt') || '5';
+          const usedCnt = new URL(fbUrl).searchParams.get('cnt') || 'bezpieczny';
+          fallbackOpened.fallbackWarning = `Serwer partners.xhamster.com przekroczył limit czasu dla parametru cnt=${origCnt} — automatycznie zastosowano bezpieczny fallback (cnt=${usedCnt}).`;
+          fallbackOpened.meta.requested_url = parsed.toString();
+          fallbackOpened.meta.fallback_source = fbUrl;
+          fallbackOpened.meta.fallback_reason = 'xhamster_cnt5_timeout_fallback';
+          return fallbackOpened;
+        } catch {
+          // Try next fallback candidate
+        }
+      }
+    }
     throw err;
   }
 }
@@ -1373,6 +1589,8 @@ export async function previewFeed(
   try {
     const iterator = iterParsedFeed(effectiveFeedType, opened.stream, {
       ...kvsOpts,
+      siteDomain:
+        kvsOpts.siteDomain || (typeof opened.meta.site_domain === 'string' ? opened.meta.site_domain : undefined),
       isDeleted: effectiveFeedType === 'removals',
     });
     for await (const rawItem of iterator) {
@@ -1440,9 +1658,19 @@ export async function previewFeed(
   }
 
   let aiAutoTaggedCount = 0;
+  let aiQuotaSkipped = false;
   if (effectiveUseAiAutoTag && pendingPreview.length > 0) {
-    const aiRes = await enrichVideosCategoriesAndTagsWithGemini(pendingPreview);
+    const aiRes = await enrichVideosCategoriesAndTagsWithGemini(pendingPreview, {
+      graceful: true,
+      chunkSize: 30,
+    });
     aiAutoTaggedCount = aiRes.enrichedCount;
+    if (aiRes.quotaSkipped) {
+      aiQuotaSkipped = true;
+      warnings.push(
+        'Pominięto automatyczne tagowanie AI (wyczerpano chwilowy lub dzienny limit zapytań API Gemini) — podgląd pobrano bez dodatkowych tagów AI.',
+      );
+    }
   }
 
   const records = pendingPreview.map((entry) => {
@@ -1464,6 +1692,14 @@ export async function previewFeed(
   opened.meta.flagged_low_bitrate = flaggedLowBitrate;
   opened.meta.ai_auto_tag = effectiveUseAiAutoTag;
   opened.meta.ai_auto_tagged_count = aiAutoTaggedCount;
+  opened.meta.ai_quota_skipped = aiQuotaSkipped;
+  const sourceLimitInfo = detectSourceImposedLimit({
+    url: opts.url,
+    feedType: effectiveFeedType,
+  });
+  if (sourceLimitInfo) {
+    opened.meta.source_limit_info = sourceLimitInfo;
+  }
   return {
     endpoint: `feed:${effectiveFeedType}`,
     preview_count: records.length,
@@ -1543,6 +1779,8 @@ export async function validateFeedData(
   try {
     const iterator = iterParsedFeed(effectiveFeedType, opened.stream, {
       ...kvsOpts,
+      siteDomain:
+        kvsOpts.siteDomain || (typeof opened.meta.site_domain === 'string' ? opened.meta.site_domain : undefined),
       isDeleted: effectiveFeedType === 'removals',
     });
     for await (const rawItem of iterator) {
@@ -1645,6 +1883,9 @@ export async function startFeedImportJob(
     preImportFilters?: Partial<PreImportFilterConfig> | Record<string, unknown>;
     aiAutoTag?: boolean;
     externalProxyUrl?: string | null;
+    resumeFromPage?: number | null;
+    resumeFromOffset?: number | null;
+    initialState?: Partial<JobState>;
     onSuccess?: (state: JobState) => Promise<void> | void;
   },
 ): Promise<JobState> {
@@ -1705,21 +1946,56 @@ export async function startFeedImportJob(
     isDeleted: resolvedType === 'removals',
   };
 
-  const canCrawlKvsPages =
+  const isRedtubePaginatedUrl = Boolean(opts.url && /api\.redtube\.com/i.test(opts.url));
+  const isChaturbatePaginatedUrl = Boolean(opts.url && resolvedType === 'chaturbate' && !opts.fileToken);
+  const isPageNumberFeed =
     Boolean(opts.url) &&
     !opts.fileToken &&
-    ((resolvedType !== 'removals' && isKvsFeedUrl(opts.url!)) || isPornhubPaginatedApiUrl(opts.url!)) &&
-    (opts.maxPages ?? 1) > 1;
-  const maxPagesToCrawl = canCrawlKvsPages ? Math.max(1, Math.min(500, opts.maxPages || 1)) : 1;
+    ((resolvedType !== 'removals' && isKvsFeedUrl(opts.url!)) ||
+      isPornhubPaginatedApiUrl(opts.url!) ||
+      isRedtubePaginatedUrl);
+  const isXhamsterExportUrl = Boolean(
+    opts.url &&
+      !opts.fileToken &&
+      resolvedType === 'vod_partner' &&
+      opts.url.toLowerCase().includes('xhamster') &&
+      opts.url.toLowerCase().includes('/export'),
+  );
+  const xhamsterBatchUrls = isXhamsterExportUrl
+    ? buildXhamsterBatchUrlsForMaxRecords(opts.url!, opts.maxRecords)
+    : [];
+  const canIterateXhamsterBatches = xhamsterBatchUrls.length > 1;
+
+  // If user left maxPages blank (null/undefined), crawl until exhaustion (unlimited);
+  // if user explicitly set maxPages === 1, fetch only 1 page.
+  const hasExplicitSinglePage = opts.maxPages !== null && opts.maxPages !== undefined && opts.maxPages <= 1;
+  const canCrawlKvsPages = (isPageNumberFeed || isChaturbatePaginatedUrl) && !hasExplicitSinglePage;
+  const maxPagesToCrawl = canIterateXhamsterBatches
+    ? xhamsterBatchUrls.length
+    : canCrawlKvsPages
+      ? opts.maxPages !== null && opts.maxPages !== undefined
+        ? Math.max(1, opts.maxPages)
+        : Number.POSITIVE_INFINITY
+      : 1;
+
+  const effectiveSourceUrl = isXhamsterExportUrl
+    ? ensureXhamsterUrlHasOptimalCnt(opts.url!, opts.maxRecords)
+    : opts.url || null;
 
   return taskQueue.enqueueTask({
     userUid,
     endpoint: endpointLabel,
     mode: effectiveMode,
     dedupMode,
-    totalPagesReported: canCrawlKvsPages ? maxPagesToCrawl : null,
+    totalPagesReported: canIterateXhamsterBatches
+      ? xhamsterBatchUrls.length
+      : canCrawlKvsPages && Number.isFinite(maxPagesToCrawl)
+        ? maxPagesToCrawl
+        : null,
+    initialState: opts.initialState,
+    resumedFromPage: opts.resumeFromPage,
     paramsJson: JSON.stringify({
-      url: opts.url || null,
+      url: effectiveSourceUrl,
       file_token: opts.fileToken || null,
       feed_type: resolvedType,
       compression: opts.compression || 'auto',
@@ -1739,6 +2015,8 @@ export async function startFeedImportJob(
       pre_import_filters: preImportFilters,
       ai_auto_tag: useAiAutoTag,
       external_proxy_url: opts.externalProxyUrl || null,
+      resumed_from_page: opts.resumeFromPage || null,
+      resumed_from_offset: opts.resumeFromOffset || null,
     }),
     mappingJson: JSON.stringify(opts.mappingRules || []),
     onSuccess: opts.onSuccess,
@@ -1760,8 +2038,10 @@ export async function startFeedImportJob(
       const collectedForFile: Array<Record<string, unknown>> = [];
       const seenFileIds = new Set<string>();
       const seenLiveIds = new Set<string>();
+      const seenXhamsterBatchIds = new Set<string>();
       const streamChecksumTracker = new StreamingChecksumTracker();
       let batchesDone = 0;
+      let aiQuotaSkippedForJob = false;
 
       const finalizeCandidates = async (
         candidates: Array<{
@@ -1771,8 +2051,15 @@ export async function startFeedImportJob(
           detectedBitrateKbps: number | null;
         }>,
       ): Promise<Array<Record<string, unknown>>> => {
-        if (useAiAutoTag && candidates.length > 0 && !ctx.isCancelled()) {
-          await enrichVideosCategoriesAndTagsWithGemini(candidates);
+        if (useAiAutoTag && !aiQuotaSkippedForJob && candidates.length > 0 && !ctx.isCancelled()) {
+          const aiRes = await enrichVideosCategoriesAndTagsWithGemini(candidates, {
+            graceful: true,
+            chunkSize: 30,
+            signal: ctx.abortSignal,
+          });
+          if (aiRes.quotaSkipped) {
+            aiQuotaSkippedForJob = true;
+          }
         }
         return candidates.map((entry) => {
           if (entry.flagLowBitrate) {
@@ -1797,7 +2084,7 @@ export async function startFeedImportJob(
             }
           }
           batchesDone += 1;
-          if (!canCrawlKvsPages) ctx.state.pages_processed = batchesDone;
+          if (!canCrawlKvsPages && !canIterateXhamsterBatches) ctx.state.pages_processed = batchesDone;
           await ctx.syncProgress();
           return;
         }
@@ -1826,15 +2113,19 @@ export async function startFeedImportJob(
           skp = res.skipped;
         }
 
-        ctx.state.pages_processed = canCrawlKvsPages ? ctx.state.pages_processed : batchesDone;
+        ctx.state.pages_processed = canCrawlKvsPages || canIterateXhamsterBatches ? ctx.state.pages_processed : batchesDone;
         ctx.state.inserted_count += ins;
         ctx.state.updated_count += upd;
         ctx.state.skipped_count += skp;
         await ctx.syncProgress();
       };
 
+      const initialPages = opts.initialState?.pages_processed ?? 0;
       const startPageNum = (() => {
-        if (!canCrawlKvsPages || !opts.url) return 1;
+        if (!isPageNumberFeed || !opts.url) return 1;
+        if (typeof opts.resumeFromPage === 'number' && opts.resumeFromPage >= 1) {
+          return opts.resumeFromPage;
+        }
         try {
           const u = new URL(opts.url);
           const p = parseInt(u.searchParams.get('page') || u.searchParams.get('p') || '1', 10);
@@ -1844,34 +2135,63 @@ export async function startFeedImportJob(
         }
       })();
 
+      const startOffset = (() => {
+        if (!isChaturbatePaginatedUrl || !opts.url) return 0;
+        if (typeof opts.resumeFromOffset === 'number' && opts.resumeFromOffset >= 0) {
+          return opts.resumeFromOffset;
+        }
+        try {
+          const u = new URL(opts.url);
+          const o = parseInt(u.searchParams.get('offset') || '0', 10);
+          return Number.isFinite(o) && o >= 0 ? o : 0;
+        } catch {
+          return 0;
+        }
+      })();
+
       const explicitPageLimit = (() => {
         if (!canCrawlKvsPages || !opts.url) return null;
-        if (isPornhubPaginatedApiUrl(opts.url)) return null;
+        if (isPornhubPaginatedApiUrl(opts.url) || isRedtubePaginatedUrl) return null;
         try {
           const u = new URL(opts.url);
           const l = parseInt(u.searchParams.get('limit') || u.searchParams.get('l') || '', 10);
-          return Number.isFinite(l) && l > 0 ? l : u.searchParams.has('days') ? null : 100;
+          if (isChaturbatePaginatedUrl) {
+            return Number.isFinite(l) && l > 0 ? Math.min(500, l) : 500;
+          }
+          return Number.isFinite(l) && l > 0 ? l : null;
         } catch {
           return null;
         }
       })();
 
+      let currentOffset = startOffset;
+      let prevPageSignature = '';
+
       for (let pageOffset = 0; pageOffset < maxPagesToCrawl; pageOffset++) {
         if (ctx.isCancelled()) break;
 
-        let targetUrl = opts.url;
-        if (canCrawlKvsPages && opts.url) {
+        let targetUrl = effectiveSourceUrl;
+        if (canIterateXhamsterBatches) {
+          targetUrl = xhamsterBatchUrls[pageOffset];
+        } else if (canCrawlKvsPages && opts.url) {
           const u = new URL(opts.url);
-          u.searchParams.set('page', String(startPageNum + pageOffset));
-          u.searchParams.delete('p');
+          if (isChaturbatePaginatedUrl) {
+            u.searchParams.set('limit', String(explicitPageLimit ?? 500));
+            u.searchParams.set('offset', String(currentOffset));
+          } else {
+            u.searchParams.set('page', String(startPageNum + pageOffset));
+            u.searchParams.delete('p');
+          }
           targetUrl = u.toString();
         }
 
         let pageFetched = 0;
+        let rawPageFetched = 0;
+        const pageHeadIds: string[] = [];
         let opened: OpenedStream | null = null;
         try {
           const cachedHttp =
-            useDeltaSync && targetUrl && !canCrawlKvsPages
+            useDeltaSync && targetUrl && !canCrawlKvsPages && !canIterateXhamsterBatches
               ? await getFeedHttpCacheEntry(userUid, targetUrl)
               : null;
 
@@ -1884,6 +2204,7 @@ export async function startFeedImportJob(
             ifModifiedSince: cachedHttp?.lastModified || null,
             sniffAutoJson: resolvedType === 'csv' && (!opts.feedType || opts.feedType === 'auto'),
             externalProxyUrl: opts.externalProxyUrl,
+            maxRecords: canIterateXhamsterBatches ? undefined : opts.maxRecords,
           });
 
           if (opened.notModified) {
@@ -1894,15 +2215,31 @@ export async function startFeedImportJob(
           }
 
           const effectiveFeedType = opened.overrideFeedType || resolvedType;
-          const contentHasher = useDeltaSync && targetUrl && !canCrawlKvsPages ? crypto.createHash('sha256') : null;
+          const contentHasher =
+            useDeltaSync && targetUrl && !canCrawlKvsPages && !canIterateXhamsterBatches
+              ? crypto.createHash('sha256')
+              : null;
 
           for await (const rawItem of iterParsedFeed(effectiveFeedType, opened.stream, {
             ...kvsOpts,
+            siteDomain:
+              kvsOpts.siteDomain || (typeof opened.meta.site_domain === 'string' ? opened.meta.site_domain : undefined),
             isDeleted: effectiveFeedType === 'removals',
           })) {
             if (ctx.isCancelled()) break;
 
+            rawPageFetched += 1;
             const item = dictBundle ? translateBongacamsRecordFields(rawItem, dictBundle) : rawItem;
+            if (canIterateXhamsterBatches) {
+              const batchKey = String(item.id || item.url || '').trim();
+              if (batchKey) {
+                if (seenXhamsterBatchIds.has(batchKey)) {
+                  ctx.state.skipped_count += 1;
+                  continue;
+                }
+                seenXhamsterBatchIds.add(batchKey);
+              }
+            }
             if (contentHasher) {
               contentHasher.update(String(item.id || item.url || ''));
               contentHasher.update('|');
@@ -1910,6 +2247,9 @@ export async function startFeedImportJob(
             }
             ctx.state.fetched_count += 1;
             pageFetched += 1;
+            if (pageHeadIds.length < 3) {
+              pageHeadIds.push(String(item.id || item.url || ''));
+            }
 
             if (effectiveMode === 'sync_removals') {
               batch.push({raw: item, mapped: item, flagLowBitrate: false, detectedBitrateKbps: null});
@@ -2004,7 +2344,7 @@ export async function startFeedImportJob(
             }
           }
 
-          if (useDeltaSync && targetUrl && !canCrawlKvsPages && !ctx.isCancelled()) {
+          if (useDeltaSync && targetUrl && !canCrawlKvsPages && !canIterateXhamsterBatches && !ctx.isCancelled()) {
             await upsertFeedHttpCacheEntry({
               userUid,
               feedUrl: targetUrl,
@@ -2018,8 +2358,8 @@ export async function startFeedImportJob(
           opened?.cleanup();
         }
 
-        if (canCrawlKvsPages) {
-          ctx.state.pages_processed = pageOffset + 1;
+        if (canCrawlKvsPages || canIterateXhamsterBatches) {
+          ctx.state.pages_processed = initialPages + pageOffset + 1;
           await ctx.syncProgress();
         }
 
@@ -2030,13 +2370,23 @@ export async function startFeedImportJob(
         ) {
           break;
         }
-        if (pageFetched === 0) break;
+        if (canIterateXhamsterBatches ? rawPageFetched === 0 : pageFetched === 0) break;
+        const currentSignature = pageHeadIds.join('|');
+        if (canCrawlKvsPages && currentSignature && currentSignature === prevPageSignature) {
+          break;
+        }
+        prevPageSignature = currentSignature;
+        if (isChaturbatePaginatedUrl) {
+          currentOffset += pageFetched;
+        }
         if (explicitPageLimit !== null && pageFetched < explicitPageLimit) break;
       }
 
       await flushBatch();
 
-      if (shouldSyncOffline && liveCamSite && !ctx.isCancelled() && seenLiveIds.size > 0) {
+      const isTruncatedByMaxRecords =
+        opts.maxRecords !== null && opts.maxRecords !== undefined && ctx.state.fetched_count >= opts.maxRecords;
+      if (shouldSyncOffline && liveCamSite && !ctx.isCancelled() && !isTruncatedByMaxRecords && seenLiveIds.size > 0) {
         const offlineCount = await markMissingLiveModelsOffline(userUid, liveCamSite, seenLiveIds);
         if (offlineCount > 0) {
           ctx.state.updated_count += offlineCount;

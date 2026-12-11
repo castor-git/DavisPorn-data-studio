@@ -7,6 +7,8 @@ import {
   utcnowStr,
 } from '../src/db/studioRepo.ts';
 
+import {deriveFeedLabel} from '../shared/feedLabeling.ts';
+import {formatGeminiErrorMessage} from '../shared/geminiError.ts';
 import {dispatchAlertNotification} from './alertNotifier.ts';
 
 export type JobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
@@ -22,6 +24,7 @@ export interface JobState {
   job_id: string;
   user_uid: string;
   endpoint: string;
+  feed_label?: string | null;
   mode: string;
   dedup_mode: string;
   priority: TaskPriority;
@@ -37,6 +40,7 @@ export interface JobState {
   error_message: string | null;
   started_at: string;
   finished_at: string | null;
+  resumed_from_page?: number | null;
 }
 
 function parseMaxRecordsFromJson(rawJson: string | null | undefined): number | null {
@@ -101,6 +105,8 @@ class TaskQueueManager {
     paramsJson: string;
     mappingJson: string;
     totalPagesReported?: number | null;
+    initialState?: Partial<JobState>;
+    resumedFromPage?: number | null;
     runner: (ctx: TaskContext) => Promise<void>;
     onSuccess?: (state: JobState) => Promise<void> | void;
   }): Promise<JobState> {
@@ -114,21 +120,23 @@ class TaskQueueManager {
       job_id: jobId,
       user_uid: opts.userUid,
       endpoint: opts.endpoint,
+      feed_label: opts.initialState?.feed_label || deriveFeedLabel(opts.endpoint, opts.paramsJson),
       mode: opts.mode,
       dedup_mode: opts.dedupMode,
       priority,
       status: 'queued',
-      pages_processed: 0,
+      pages_processed: opts.initialState?.pages_processed ?? 0,
       total_pages_reported: opts.totalPagesReported ?? null,
       max_records: parseMaxRecordsFromJson(opts.paramsJson),
-      fetched_count: 0,
-      inserted_count: 0,
-      updated_count: 0,
-      skipped_count: 0,
+      fetched_count: opts.initialState?.fetched_count ?? 0,
+      inserted_count: opts.initialState?.inserted_count ?? 0,
+      updated_count: opts.initialState?.updated_count ?? 0,
+      skipped_count: opts.initialState?.skipped_count ?? 0,
       output_file: null,
       error_message: null,
       started_at: now,
       finished_at: null,
+      resumed_from_page: opts.resumedFromPage ?? null,
     };
 
     this.jobs.set(jobId, state);
@@ -217,7 +225,8 @@ class TaskQueueManager {
           state.status = 'cancelled';
         } else {
           state.status = 'failed';
-          state.error_message = (err as Error).message || 'Nieznany błąd zadania.';
+          const rawMsg = (err as Error)?.message || String(err || '');
+          state.error_message = formatGeminiErrorMessage(err) || rawMsg || 'Nieznany błąd zadania.';
           void dispatchAlertNotification(userUid, {
             severity: 'error',
             title: `Błąd zadania kolejki #${nextJobId} (${state.endpoint})`,
@@ -256,6 +265,7 @@ class TaskQueueManager {
       job_id: row.jobId,
       user_uid: row.userUid,
       endpoint: row.endpoint,
+      feed_label: deriveFeedLabel(row.endpoint, row.paramsJson),
       mode: row.mode,
       dedup_mode: 'upsert',
       priority: 'normal',
@@ -414,6 +424,7 @@ class TaskQueueManager {
         job_id: row.job_id,
         user_uid: userUid,
         endpoint: row.endpoint,
+        feed_label: row.feed_label || deriveFeedLabel(row.endpoint),
         mode: row.mode,
         dedup_mode: 'upsert',
         priority: 'normal',
@@ -438,6 +449,27 @@ class TaskQueueManager {
       active_jobs: activeJobs,
       jobs: merged.slice(0, limit),
     };
+  }
+
+  public removeFinishedUserJobs(
+    userUid: string,
+    opts: {jobIds?: string[]; scope?: 'finished' | 'failed' | 'all'} = {},
+  ): number {
+    const scope = opts.scope || 'finished';
+    const targetIds = opts.jobIds ? new Set(opts.jobIds) : null;
+    let removed = 0;
+
+    for (const [id, st] of Array.from(this.jobs.entries())) {
+      if (st.user_uid !== userUid) continue;
+      if (st.status === 'running' || st.status === 'queued') continue;
+      if (targetIds && !targetIds.has(id)) continue;
+      if (scope === 'failed' && st.status !== 'failed' && st.status !== 'cancelled') continue;
+      this.jobs.delete(id);
+      this.cancelFlags.delete(id);
+      this.queuedRunners.delete(id);
+      removed += 1;
+    }
+    return removed;
   }
 
   public async syncLogDb(jobId: string, snap: JobState): Promise<void> {

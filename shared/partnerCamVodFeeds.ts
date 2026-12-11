@@ -1,3 +1,5 @@
+import {XHAMSTER_OFFICIAL_URLS} from './xhamsterFeeds.ts';
+
 export type NewPartnerFeedKind =
   | 'stripchat'
   | 'cam4'
@@ -36,7 +38,8 @@ export function buildStripchatFeedUrl(opts: {
   tag?: string;
 }): string {
   const params = new URLSearchParams();
-  params.set('limit', String(Math.max(1, Math.min(200, Number(opts.limit) || 60))));
+  // Stripchat External API v4 imposes a hard upstream limit of 200 models per request
+  params.set('limit', String(Math.max(1, Math.min(200, Number(opts.limit) || 200))));
   if (opts.userId && opts.userId.trim()) params.set('userId', opts.userId.trim());
   if (opts.modelsCountry && opts.modelsCountry.trim()) {
     params.set('modelsCountry', opts.modelsCountry.trim().toLowerCase());
@@ -51,11 +54,12 @@ export const PARTNER_CAM_VOD_PRESETS: PartnerConnectorPreset[] = [
     id: 'stripchat-online-json',
     kind: 'stripchat',
     group: 'live_cams',
-    label: 'Stripchat Affiliate API v4 (Online JSON)',
+    label: 'Stripchat Affiliate API v4 (Online JSON — limit źródła: 200)',
     domain: 'stripchat.com',
     feed_type: 'stripchat',
-    default_url: 'https://stripchat.com/api/external/v4/widget/?limit=60',
-    description: 'Pokoje online Stripchat z miniaturami HD, tagami, krajem, widzami i statusem interactive toy.',
+    default_url: 'https://stripchat.com/api/external/v4/widget/?limit=200',
+    description:
+      'Pokoje online Stripchat z miniaturami HD, tagami, krajem, widzami i statusem interactive toy. Uwaga: zewnętrzne API Stripchat v4 narzuca limit maks. 200 modeli na zapytanie.',
     supports_offline_sync: true,
   },
   {
@@ -65,7 +69,7 @@ export const PARTNER_CAM_VOD_PRESETS: PartnerConnectorPreset[] = [
     label: 'CAM4 Affiliates API (Online JSON)',
     domain: 'cam4.com',
     feed_type: 'cam_partner',
-    default_url: 'https://www.cam4.com/api/v1/online?format=json&limit=100',
+    default_url: 'https://www.cam4.com/api/v1/online?format=json&limit=500',
     description: 'Ujednolicony adapter pokoi live CAM4 z normalizacją płci, języka, HD i liczby widzów.',
     supports_offline_sync: true,
   },
@@ -76,7 +80,7 @@ export const PARTNER_CAM_VOD_PRESETS: PartnerConnectorPreset[] = [
     label: 'LiveJasmin / AWEmpire Promo API (JSON)',
     domain: 'livejasmin.com',
     feed_type: 'cam_partner',
-    default_url: 'https://pt.ptawe.com/api/video-promotion/v1/list?psid=demo&accessKey=demo&limit=60',
+    default_url: 'https://pt.ptawe.com/api/video-promotion/v1/list?psid=demo&accessKey=demo&limit=200',
     description: 'Konektor modeli online LiveJasmin (AWEmpire) — wymaga własnego psid i accessKey w URL.',
     supports_offline_sync: true,
   },
@@ -87,7 +91,7 @@ export const PARTNER_CAM_VOD_PRESETS: PartnerConnectorPreset[] = [
     label: 'MyFreeCams Online Feed (JSON)',
     domain: 'myfreecams.com',
     feed_type: 'cam_partner',
-    default_url: 'https://api.myfreecams.com/models/online?limit=100',
+    default_url: 'https://api.myfreecams.com/models/online?limit=500',
     description: 'Lista aktywnych modelek MyFreeCams z metadanymi pokoju i statusem online.',
     supports_offline_sync: true,
   },
@@ -114,7 +118,41 @@ export const PARTNER_CAM_VOD_PRESETS: PartnerConnectorPreset[] = [
     supports_offline_sync: false,
   },
   {
+    id: 'xhamster-straight-export',
+    kind: 'xhamster',
+    group: 'vod',
+    label: 'xHamster Partner Export (Straight Feed)',
+    domain: 'xhamster.com',
+    feed_type: 'vod_partner',
+    default_url: XHAMSTER_OFFICIAL_URLS.straight,
+    description: 'Oficjalny eksport xHamster (kategoria Straight / Webmasters API) z filtrami kanałów i formatem CSV/JSON.',
+    supports_offline_sync: false,
+  },
+  {
+    id: 'xhamster-gay-export',
+    kind: 'xhamster',
+    group: 'vod',
+    label: 'xHamster Partner Export (Gay Feed)',
+    domain: 'xhamster.com',
+    feed_type: 'vod_partner',
+    default_url: XHAMSTER_OFFICIAL_URLS.gay,
+    description: 'Oficjalny eksport xHamster (kategoria Gay / Webmasters API) z filtrami kanałów i formatem CSV/JSON.',
+    supports_offline_sync: false,
+  },
+  {
+    id: 'xhamster-shemale-export',
+    kind: 'xhamster',
+    group: 'vod',
+    label: 'xHamster Partner Export (Shemale Feed)',
+    domain: 'xhamster.com',
+    feed_type: 'vod_partner',
+    default_url: XHAMSTER_OFFICIAL_URLS.shemale,
+    description: 'Oficjalny eksport xHamster (kategoria Shemale / Webmasters API) z filtrami kanałów i formatem CSV/JSON.',
+    supports_offline_sync: false,
+  },
+  {
     id: 'youporn-feed-csv',
+
     kind: 'youporn',
     group: 'vod',
     label: 'YouPorn Webmasters Dump (CSV / JSON / XML)',

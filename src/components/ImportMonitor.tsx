@@ -10,22 +10,13 @@ import {
   X,
 } from 'lucide-react';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {
-  Bar,
-  BarChart,
-  CartesianGrid,
-  Cell,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
 import {apiFetch} from '../api';
 import type {JobState} from '../types';
+import {formatUiErrorMessage} from '../utils/apiErrorFormat';
 import {
   calculateJobProgressPct,
   detectNewlyFailedJobs,
-  formatMonitorEndpoint,
+  formatJobFeedName,
 } from '../utils/importMonitorUtils';
 import {
   detectNewlyFinishedJobsForWebNotification,
@@ -53,70 +44,6 @@ export interface ImportMonitorProps {
   onOpenQueue?: () => void;
 }
 
-interface ChartDatum {
-  jobId: string;
-  shortName: string;
-  endpointLabel: string;
-  status: JobState['status'];
-  progress: number;
-  progressLabel: string;
-  estimated: boolean;
-  fetchedCount: number;
-  insertedCount: number;
-  errorMessage: string | null;
-}
-
-const BAR_COLORS: Record<JobState['status'], string> = {
-  running: '#2563eb',
-  queued: '#94a3b8',
-  failed: '#dc2626',
-  completed: '#16a34a',
-  cancelled: '#64748b',
-};
-
-function MonitorTooltip({
-  active,
-  payload,
-}: {
-  active?: boolean;
-  payload?: Array<{payload: ChartDatum}>;
-}) {
-  if (!active || !payload?.length) return null;
-  const d = payload[0].payload;
-  const statusText =
-    d.status === 'running'
-      ? 'W trakcie'
-      : d.status === 'queued'
-        ? 'W kolejce'
-        : d.status === 'failed'
-          ? 'Błąd API'
-          : d.status === 'completed'
-            ? 'Ukończono'
-            : 'Anulowano';
-
-  return (
-    <div className="max-w-xs rounded-lg border border-slate-200 bg-white p-2.5 text-xs shadow-md">
-      <p className="font-semibold text-slate-900">{d.endpointLabel}</p>
-      <p className="font-mono text-[11px] text-slate-500">
-        #{d.jobId.slice(0, 8)} · {statusText}
-      </p>
-      <div className="mt-1.5 space-y-0.5 tabular-nums text-slate-700">
-        <p>
-          Postęp: <strong className="font-mono text-slate-900">{d.progressLabel}</strong>
-          {d.estimated ? ' (szacunek strumienia)' : ''}
-        </p>
-        <p>
-          Odczytano: <strong className="font-mono">{d.fetchedCount.toLocaleString('pl-PL')}</strong> · Zapisano:{' '}
-          <strong className="font-mono text-emerald-700">{d.insertedCount.toLocaleString('pl-PL')}</strong>
-        </p>
-      </div>
-      {d.errorMessage && (
-        <p className="mt-1.5 rounded bg-rose-50 px-2 py-1 text-[11px] text-rose-800">{d.errorMessage}</p>
-      )}
-    </div>
-  );
-}
-
 export function ImportMonitor({
   onNotify,
   trackedJobId = null,
@@ -137,9 +64,12 @@ export function ImportMonitor({
   const prevStatusMapRef = useRef<Map<string, JobState['status']>>(new Map());
   const initializedRef = useRef(false);
   const apiErrorNotifiedRef = useRef(false);
+  const inFlightRef = useRef(false);
 
   const fetchJobs = useCallback(
     async (silent = true) => {
+      if (inFlightRef.current) return;
+      inFlightRef.current = true;
       if (!silent) setLoading(true);
       try {
         const res = await apiFetch<JobsListResponse>('/api/jobs?limit=40');
@@ -163,10 +93,10 @@ export function ImportMonitor({
 
         if (newlyFailed.length > 0) {
           for (const failedJob of newlyFailed) {
-            const label = formatMonitorEndpoint(failedJob.endpoint);
-            const reason = failedJob.error_message || 'Nieznany błąd połączenia z API.';
+            const label = formatJobFeedName(failedJob);
+            const reason = formatUiErrorMessage(failedJob.error_message, 'Nieznany błąd połączenia z API.');
             onNotify(
-              `Zadanie #${failedJob.job_id.slice(0, 8)} (${label}) zmieniło status na FAILED: ${reason}`,
+              `Zadanie ${label} (#${failedJob.job_id.slice(0, 8)}) zmieniło status na FAILED: ${reason}`,
               'err',
             );
           }
@@ -199,6 +129,7 @@ export function ImportMonitor({
           onNotify(`ImportMonitor — błąd połączenia z API: ${msg}`, 'err');
         }
       } finally {
+        inFlightRef.current = false;
         setLoading(false);
       }
     },
@@ -237,10 +168,10 @@ export function ImportMonitor({
     return combined;
   }, [activeJobs, visibleFailedJobs]);
 
-  // Adaptive polling: fast 1.5s when tasks are active, 5s idle check to catch background/scheduled jobs
   useEffect(() => {
-    const intervalMs = activeJobs.length > 0 ? 1500 : 5000;
+    const intervalMs = activeJobs.length > 0 ? 2000 : 8000;
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void fetchJobs(true);
     }, intervalMs);
     return () => window.clearInterval(timer);
@@ -288,28 +219,6 @@ export function ImportMonitor({
   const runningCount = activeJobs.filter((j) => j.status === 'running').length;
   const queuedCount = activeJobs.filter((j) => j.status === 'queued').length;
   const failedCount = visibleFailedJobs.length;
-
-  const chartData: ChartDatum[] = useMemo(
-    () =>
-      monitoredJobs.map((job) => {
-        const prog = calculateJobProgressPct(job);
-        const epLabel = formatMonitorEndpoint(job.endpoint);
-        const compactLabel = epLabel.length > 18 ? `${epLabel.slice(0, 17)}…` : epLabel;
-        return {
-          jobId: job.job_id,
-          shortName: `#${job.job_id.slice(0, 6)} ${compactLabel}`,
-          endpointLabel: epLabel,
-          status: job.status,
-          progress: prog.percent,
-          progressLabel: prog.label,
-          estimated: prog.estimated,
-          fetchedCount: job.fetched_count,
-          insertedCount: job.inserted_count,
-          errorMessage: job.error_message,
-        };
-      }),
-    [monitoredJobs],
-  );
 
   return (
     <section className="overflow-hidden rounded-lg border border-slate-200 bg-white">
@@ -424,162 +333,125 @@ export function ImportMonitor({
 
       {monitoredJobs.length === 0 ? (
         <div className="px-5 py-7 text-center text-xs text-slate-500">
-          Brak aktywnych zadań importu w backendzie. Uruchom import powyżej lub z harmonogramu, aby zobaczyć wykres postępu na żywo.
+          Brak aktywnych zadań importu w backendzie. Uruchom import powyżej lub z harmonogramu, aby monitorować zadania na żywo.
         </div>
       ) : (
-        <div className="grid grid-cols-1 divide-y divide-slate-200 lg:grid-cols-12 lg:divide-x lg:divide-y-0">
-          {/* Recharts BarChart of active job percentages */}
-          <div className="p-4 sm:p-5 lg:col-span-5">
-            <div className="mb-2 flex items-center justify-between">
-              <h3 className="text-xs font-semibold text-slate-800">Postęp procentowy zadań (%)</h3>
-              <span className="text-[11px] text-slate-500 tabular-nums">
-                {activeJobs.length > 0 ? 'Odświeżanie co 1,5 s' : 'Ostatnie alerty'}
-              </span>
-            </div>
-            <div className="h-56 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={chartData} margin={{top: 8, right: 12, left: -16, bottom: 8}}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
-                  <XAxis
-                    dataKey="shortName"
-                    stroke="#64748b"
-                    fontSize={10}
-                    tickLine={false}
-                    interval={0}
-                    angle={chartData.length > 3 ? -12 : 0}
-                    textAnchor={chartData.length > 3 ? 'end' : 'middle'}
-                    height={chartData.length > 3 ? 42 : 28}
-                  />
-                  <YAxis
-                    domain={[0, 100]}
-                    stroke="#64748b"
-                    fontSize={11}
-                    tickFormatter={(v) => `${v}%`}
-                    tickLine={false}
-                  />
-                  <Tooltip content={<MonitorTooltip />} cursor={{fill: '#f1f5f9'}} />
-                  <Bar dataKey="progress" radius={[4, 4, 0, 0]} maxBarSize={52} isAnimationActive={false}>
-                    {chartData.map((entry) => (
-                      <Cell key={entry.jobId} fill={BAR_COLORS[entry.status] || '#2563eb'} />
-                    ))}
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
+        <div className="w-full divide-y divide-slate-100 max-h-80 overflow-y-auto">
+          {monitoredJobs.map((job) => {
+            const prog = calculateJobProgressPct(job);
+            const isTracked = trackedJobId === job.job_id;
+            const feedTitle = formatJobFeedName(job);
+            return (
+              <div
+                key={job.job_id}
+                className={`space-y-2 px-5 py-3.5 text-xs ${
+                  job.status === 'failed'
+                    ? 'bg-rose-50/50'
+                    : isTracked
+                      ? 'bg-blue-50/35'
+                      : 'bg-white'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2 pt-0.5">
+                    {job.status === 'running' ? (
+                      <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-blue-600" />
+                    ) : job.status === 'queued' ? (
+                      <Clock className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                    ) : (
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-600" />
+                    )}
+                    <span className="font-semibold text-slate-900 truncate">{feedTitle}</span>
+                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                      {job.mode}
+                    </span>
+                  </div>
 
-          {/* Real-time active & failed jobs list */}
-          <div className="divide-y divide-slate-100 lg:col-span-7 max-h-72 overflow-y-auto">
-            {monitoredJobs.map((job) => {
-              const prog = calculateJobProgressPct(job);
-              const isTracked = trackedJobId === job.job_id;
-              return (
-                <div
-                  key={job.job_id}
-                  className={`space-y-2 px-5 py-3.5 text-xs ${
-                    job.status === 'failed'
-                      ? 'bg-rose-50/50'
-                      : isTracked
-                        ? 'bg-blue-50/35'
-                        : 'bg-white'
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex min-w-0 flex-wrap items-center gap-2">
-                      {job.status === 'running' ? (
-                        <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-blue-600" />
-                      ) : job.status === 'queued' ? (
-                        <Clock className="h-3.5 w-3.5 shrink-0 text-slate-500" />
-                      ) : (
-                        <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-600" />
-                      )}
-                      <span className="font-mono font-semibold text-slate-700">#{job.job_id.slice(0, 8)}</span>
-                      <span className="font-semibold text-slate-900">{formatMonitorEndpoint(job.endpoint)}</span>
-                      <span className="text-slate-500">{job.mode}</span>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`font-mono font-bold tabular-nums ${
-                          job.status === 'failed'
-                            ? 'text-rose-700'
-                            : job.status === 'running'
-                              ? 'text-blue-700'
-                              : 'text-slate-600'
-                        }`}
+                  <div className="flex flex-col items-end gap-0.5 shrink-0">
+                    {(job.status === 'running' || job.status === 'queued') && (
+                      <button
+                        type="button"
+                        onClick={() => void handleCancelJob(job.job_id)}
+                        className="inline-flex items-center gap-1 rounded border border-rose-200 bg-white px-2.5 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-50 cursor-pointer whitespace-nowrap shrink-0"
                       >
-                        {prog.label}
-                      </span>
-                      {(job.status === 'running' || job.status === 'queued') && (
-                        <button
-                          type="button"
-                          onClick={() => void handleCancelJob(job.job_id)}
-                          className="inline-flex items-center gap-1 rounded border border-rose-200 bg-white px-2 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-50 cursor-pointer"
-                        >
-                          <Square className="h-2.5 w-2.5" />
-                          {job.status === 'queued' ? 'Usuń' : 'Zatrzymaj'}
-                        </button>
-                      )}
-                      {job.status === 'failed' && (
-                        <button
-                          type="button"
-                          title="Ukryj ten błąd w monitorze"
-                          onClick={() => setDismissedFailedIds((prev) => [...prev, job.job_id])}
-                          className="rounded p-1 text-slate-400 hover:bg-rose-100 hover:text-rose-700 cursor-pointer"
-                        >
-                          <X className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
+                        <Square className="h-2.5 w-2.5" />
+                        {job.status === 'queued' ? 'Usuń' : 'Zatrzymaj'}
+                      </button>
+                    )}
+                    {job.status === 'failed' && (
+                      <button
+                        type="button"
+                        title="Ukryj ten błąd w monitorze"
+                        onClick={() => setDismissedFailedIds((prev) => [...prev, job.job_id])}
+                        className="rounded p-1 text-slate-400 hover:bg-rose-100 hover:text-rose-700 cursor-pointer"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                    <span className="font-mono text-[10px] font-normal text-slate-400 select-all">
+                      #{job.job_id.slice(0, 8)}
+                    </span>
                   </div>
+                </div>
 
-                  {/* Thin real-time linear progress bar */}
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
-                    <div
-                      className={`h-full transition-all duration-300 ${
-                        job.status === 'failed'
-                          ? 'bg-rose-600'
-                          : job.status === 'running'
-                            ? 'bg-blue-600'
-                            : 'bg-slate-400'
-                      }`}
-                      style={{width: `${prog.percent}%`}}
-                    />
-                  </div>
+                {/* Thin linear activity bar (without percentage numbers) */}
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+                  <div
+                    className={`h-full transition-all duration-300 ${
+                      job.status === 'failed'
+                        ? 'bg-rose-600'
+                        : job.status === 'running'
+                          ? 'bg-blue-600'
+                          : 'bg-slate-400'
+                    }`}
+                    style={{width: `${prog.percent}%`}}
+                  />
+                </div>
 
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-600 tabular-nums">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-600 tabular-nums">
+                  <span>
+                    Strony/Etapy:{' '}
+                    <strong className="font-mono text-slate-900">
+                      {job.pages_processed}
+                      {job.total_pages_reported ? ` / ${job.total_pages_reported}` : ''}
+                    </strong>
+                  </span>
+                  <span>
+                    Odczytane:{' '}
+                    <strong className="font-mono text-slate-900">
+                      {job.fetched_count.toLocaleString('pl-PL')}
+                    </strong>
+                  </span>
+                  <span>
+                    Dodane:{' '}
+                    <strong className="font-mono text-emerald-700">
+                      {job.inserted_count.toLocaleString('pl-PL')}
+                    </strong>
+                  </span>
+                  <span>
+                    Zaktualizowane:{' '}
+                    <strong className="font-mono text-blue-700">
+                      {job.updated_count.toLocaleString('pl-PL')}
+                    </strong>
+                  </span>
+                  {job.skipped_count > 0 && (
                     <span>
-                      Strony/Etapy:{' '}
-                      <strong className="font-mono text-slate-900">
-                        {job.pages_processed}
-                        {job.total_pages_reported ? ` / ${job.total_pages_reported}` : ''}
+                      Pominięte:{' '}
+                      <strong className="font-mono text-slate-500">
+                        {job.skipped_count.toLocaleString('pl-PL')}
                       </strong>
                     </span>
-                    <span>
-                      Odczytane: <strong className="font-mono text-slate-900">{job.fetched_count}</strong>
-                    </span>
-                    <span>
-                      Dodane: <strong className="font-mono text-emerald-700">{job.inserted_count}</strong>
-                    </span>
-                    <span>
-                      Zaktualizowane: <strong className="font-mono text-blue-700">{job.updated_count}</strong>
-                    </span>
-                    {job.skipped_count > 0 && (
-                      <span>
-                        Pominięte: <strong className="font-mono text-slate-500">{job.skipped_count}</strong>
-                      </span>
-                    )}
-                  </div>
-
-                  {job.error_message && (
-                    <div className="rounded border border-rose-200 bg-rose-100/70 px-2.5 py-1.5 text-[11px] text-rose-900">
-                      <strong>Błąd API:</strong> {job.error_message}
-                    </div>
                   )}
                 </div>
-              );
-            })}
-          </div>
+
+                {job.error_message && (
+                  <div className="rounded border border-rose-200 bg-rose-100/70 px-2.5 py-1.5 text-[11px] text-rose-900 break-words">
+                    <strong>Błąd API:</strong> {formatUiErrorMessage(job.error_message)}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
     </section>

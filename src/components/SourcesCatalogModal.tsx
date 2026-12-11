@@ -34,6 +34,112 @@ import {
   type SourceCatalogEntry,
   type SourceCatalogField,
 } from '../utils/sourcesCatalog';
+import {type SmartColumnDef, useSmartTable} from '../utils/useSmartTable';
+import {SmartTableColumnsButton, SmartTableTh} from './common/SmartTableControls';
+
+interface SourceCatalogFieldsTableProps {
+  source: SourceCatalogEntry;
+  onCopyField: (sourceId: string, fieldName: string) => void;
+}
+
+function SourceCatalogFieldsTable({source, onCopyField}: SourceCatalogFieldsTableProps) {
+  const rows = useMemo(
+    () => source.fields.map((field, origIdx) => ({field, origIdx})),
+    [source.fields],
+  );
+  const cols = useMemo<SmartColumnDef<{field: SourceCatalogField; origIdx: number}>[]>(
+    () => [
+      {key: 'num', label: '#', defaultWidth: 60, sortValue: (r) => r.origIdx + 1},
+      {key: 'name', label: 'Nazwa pola', defaultWidth: 185, sortValue: (r) => r.field.name},
+      {key: 'type', label: 'Typ', defaultWidth: 95, sortValue: (r) => r.field.type || 'TEXT'},
+      {
+        key: 'target',
+        label: 'Sugerowane mapowanie (SQL)',
+        defaultWidth: 210,
+        sortValue: (r) => r.field.targetColumnSuggestion || '',
+      },
+      {
+        key: 'description',
+        label: 'Opis / Zastosowanie',
+        defaultWidth: 280,
+        sortValue: (r) => r.field.description || '',
+      },
+      {key: 'copy', label: 'Kopiuj', defaultWidth: 70, align: 'right', sortable: false},
+    ],
+    [],
+  );
+  const table = useSmartTable({
+    tableId: 'sources_catalog_fields',
+    columns: cols,
+    rows,
+  });
+
+  return (
+    <div className="mt-3 space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[11px] font-medium text-slate-500">
+          Szczegóły pól ({source.fields.length})
+        </span>
+        <SmartTableColumnsButton table={table} compact />
+      </div>
+      <div className="overflow-x-auto rounded-lg border border-slate-200">
+        <table className="w-full border-collapse text-left text-xs">
+          <thead>
+            <tr className="border-b border-slate-200 bg-slate-100/80 text-slate-700 font-semibold">
+              <SmartTableTh table={table} colKey="num" />
+              <SmartTableTh table={table} colKey="name" />
+              <SmartTableTh table={table} colKey="type" />
+              <SmartTableTh table={table} colKey="target" />
+              <SmartTableTh table={table} colKey="description" />
+              <SmartTableTh table={table} colKey="copy" />
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {table.sortedRows.map(({field, origIdx}) => (
+              <tr key={field.name} className="hover:bg-slate-50">
+                {table.isColumnVisible('num') && (
+                  <td className="px-3 py-1.5 font-mono text-[11px] text-slate-500 tabular-nums">
+                    {origIdx + 1}
+                  </td>
+                )}
+                {table.isColumnVisible('name') && (
+                  <td className="px-3 py-1.5 font-mono text-[11px] font-semibold text-slate-900">
+                    {field.name}
+                  </td>
+                )}
+                {table.isColumnVisible('type') && (
+                  <td className="px-3 py-1.5 font-mono text-[11px] text-slate-600">
+                    {field.type || 'TEXT'}
+                  </td>
+                )}
+                {table.isColumnVisible('target') && (
+                  <td className="px-3 py-1.5 font-mono text-[11px] text-indigo-700">
+                    {field.targetColumnSuggestion || '—'}
+                  </td>
+                )}
+                {table.isColumnVisible('description') && (
+                  <td className="px-3 py-1.5 text-slate-600">{field.description || '—'}</td>
+                )}
+                {table.isColumnVisible('copy') && (
+                  <td className="px-3 py-1.5 text-right">
+                    <button
+                      type="button"
+                      onClick={() => onCopyField(source.id, field.name)}
+                      className="rounded p-1 text-slate-500 hover:bg-slate-200 hover:text-slate-800 cursor-pointer"
+                      title="Kopiuj nazwę pola"
+                    >
+                      <Copy className="h-3 w-3" />
+                    </button>
+                  </td>
+                )}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
 
 export interface SourcesCatalogModalProps {
   open: boolean;
@@ -683,49 +789,7 @@ export function SourcesCatalogModal({
                     </div>
 
                     {isExpanded && (
-                      <div className="mt-3 overflow-x-auto rounded-lg border border-slate-200">
-                        <table className="w-full border-collapse text-left text-xs">
-                          <thead>
-                            <tr className="border-b border-slate-200 bg-slate-100/80 text-slate-700 font-semibold">
-                              <th className="px-3 py-2 w-12">#</th>
-                              <th className="px-3 py-2">Nazwa pola</th>
-                              <th className="px-3 py-2">Typ</th>
-                              <th className="px-3 py-2">Sugerowane mapowanie (SQL)</th>
-                              <th className="px-3 py-2">Opis / Zastosowanie</th>
-                              <th className="px-3 py-2 text-right">Kopiuj</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100">
-                            {source.fields.map((field, idx) => (
-                              <tr key={field.name} className="hover:bg-slate-50">
-                                <td className="px-3 py-1.5 font-mono text-[11px] text-slate-500 tabular-nums">
-                                  {idx + 1}
-                                </td>
-                                <td className="px-3 py-1.5 font-mono text-[11px] font-semibold text-slate-900">
-                                  {field.name}
-                                </td>
-                                <td className="px-3 py-1.5 font-mono text-[11px] text-slate-600">
-                                  {field.type || 'TEXT'}
-                                </td>
-                                <td className="px-3 py-1.5 font-mono text-[11px] text-indigo-700">
-                                  {field.targetColumnSuggestion || '—'}
-                                </td>
-                                <td className="px-3 py-1.5 text-slate-600">{field.description || '—'}</td>
-                                <td className="px-3 py-1.5 text-right">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleCopySingleField(source.id, field.name)}
-                                    className="rounded p-1 text-slate-500 hover:bg-slate-200 hover:text-slate-800 cursor-pointer"
-                                    title="Kopiuj nazwę pola"
-                                  >
-                                    <Copy className="h-3 w-3" />
-                                  </button>
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
+                      <SourceCatalogFieldsTable source={source} onCopyField={handleCopySingleField} />
                     )}
                   </div>
                 </div>

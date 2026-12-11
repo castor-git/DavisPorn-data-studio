@@ -194,7 +194,7 @@ export class StreamingChecksumTracker {
   private readonly seen = new Map<string, string>();
   public rejectedCount = 0;
 
-  constructor(maxEntries = 200_000) {
+  constructor(maxEntries = 5_000_000) {
     this.maxEntries = Math.max(100, maxEntries);
   }
 

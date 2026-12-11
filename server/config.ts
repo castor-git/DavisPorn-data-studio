@@ -13,7 +13,7 @@ export const settings = {
   apiTimeoutMs: 25_000,
   feedTimeoutMs: 120_000,
   apiMaxRetries: 5,
-  port: Number(process.env.PORT || 3000),
+  port: process.env.NODE_ENV === 'production' ? Number(process.env.PORT || 3000) : 3000,
 };
 
 export function ensureDirectories(): void {

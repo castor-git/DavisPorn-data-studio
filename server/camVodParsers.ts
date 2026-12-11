@@ -1,5 +1,7 @@
 import fs from 'fs';
 import {detectCamPartnerDomain, detectVodPartnerDomain} from '../shared/partnerCamVodFeeds.ts';
+import {buildXhamsterKeywords, parseMultiValueList} from '../shared/xhamsterFeeds.ts';
+import {splitXhamsterSpaceSeparatedChannels} from './xhamsterCategorySplitter.ts';
 
 function formatDurationLabel(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
@@ -10,15 +12,46 @@ function formatDurationLabel(sec: number): string {
   return `${m}:${String(rem).padStart(2, '0')}`;
 }
 
+function decodeHtmlEntities(input: string): string {
+  if (!input || !input.includes('&')) return input;
+  const named: Record<string, string> = {
+    amp: '&',
+    lt: '<',
+    gt: '>',
+    quot: '"',
+    apos: "'",
+    nbsp: ' ',
+  };
+  return input.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]{1,10});/g, (full, entity: string) => {
+    if (entity.startsWith('#x') || entity.startsWith('#X')) {
+      const cp = Number.parseInt(entity.slice(2), 16);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : full;
+    }
+    if (entity.startsWith('#')) {
+      const cp = Number.parseInt(entity.slice(1), 10);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : full;
+    }
+    return named[entity.toLowerCase()] ?? full;
+  });
+}
+
 function parseDurationToSeconds(val: unknown): number {
   if (typeof val === 'number' && Number.isFinite(val)) return Math.max(0, Math.floor(val));
   const str = String(val ?? '').trim();
   if (!str) return 0;
   if (/^\d+$/.test(str)) return Number(str);
   const parts = str.split(':').map(Number);
-  if (parts.every((n) => Number.isFinite(n))) {
+  if (parts.length >= 2 && parts.every((n) => Number.isFinite(n))) {
     if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
     if (parts.length === 2) return parts[0] * 60 + parts[1];
+  }
+  const hmsMatch = /^(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?$/i.exec(str);
+  if (hmsMatch && (hmsMatch[1] || hmsMatch[2] || hmsMatch[3])) {
+    return (
+      Number(hmsMatch[1] || 0) * 3600 +
+      Number(hmsMatch[2] || 0) * 60 +
+      Number(hmsMatch[3] || 0)
+    );
   }
   return 0;
 }
@@ -31,23 +64,23 @@ function normalizeUrl(val: unknown): string {
 }
 
 function normalizeTagsArray(raw: unknown): string[] {
-  if (!raw) return [];
-  if (Array.isArray(raw)) {
-    return raw
-      .map((item) => {
-        if (typeof item === 'string') return item.trim();
-        if (item && typeof item === 'object') {
-          const obj = item as Record<string, unknown>;
-          return String(obj.tag_name ?? obj.name ?? obj.title ?? obj.category ?? '').trim();
-        }
-        return '';
-      })
-      .filter(Boolean);
+  return parseMultiValueList(raw).map((entry) => decodeHtmlEntities(entry).trim()).filter(Boolean);
+}
+
+function mergeUniqueTagArrays(...sources: unknown[]): string[] {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const src of sources) {
+    for (const token of normalizeTagsArray(src)) {
+      const clean = token.replace(/\s+/g, ' ').trim();
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(clean);
+    }
   }
-  return String(raw)
-    .split(/[,;|]/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  return merged;
 }
 
 function extractXmlTag(block: string, tag: string): string {
@@ -56,37 +89,280 @@ function extractXmlTag(block: string, tag: string): string {
   return m ? m[1].trim() : '';
 }
 
+function isThumbImageUrl(val: string): boolean {
+  const s = String(val ?? '').trim();
+  if (!/^https?:\/\//i.test(s) && !s.startsWith('//')) return false;
+  const lower = s.toLowerCase();
+  if (
+    lower.includes('get_thumbs.php') ||
+    lower.includes('/videos/') ||
+    lower.includes('/movies/') ||
+    lower.includes('xh.partners/x/') ||
+    lower.includes('/embed/') ||
+    /\.(?:mp4|webm|m3u8|mov)(?:[?#]|$)/i.test(lower)
+  ) {
+    return false;
+  }
+  return (
+    /\.(?:jpe?g|png|webp|gif|avif)(?:[?#]|$)/i.test(lower) ||
+    /xhcdn\.com\/[a-z0-9_-]+\//i.test(lower)
+  );
+}
+
+function normalizeDelimitedHeader(raw: string): string {
+  return raw
+    .replace(/^\uFEFF/, '')
+    .replace(/^#+/, '')
+    .trim()
+    .toLowerCase();
+}
+
+function splitDelimitedLine(line: string, sep: string): string[] {
+  const cells: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  for (let idx = 0; idx < line.length; idx++) {
+    const ch = line[idx];
+    if (ch === '"') {
+      if (!inQuotes) {
+        // Only enter CSV quote mode at the start of a field when a matching closing quote exists.
+        // Prevents unescaped literal quotes inside titles/descriptions (e.g. 5'8" or "Wait") from swallowing delimiters.
+        if (current === '' && line.indexOf('"', idx + 1) !== -1) {
+          inQuotes = true;
+        } else {
+          current += ch;
+        }
+      } else if (line[idx + 1] === '"') {
+        current += '"';
+        idx += 1;
+      } else {
+        inQuotes = false;
+      }
+    } else if (ch === sep && !inQuotes) {
+      // Do not split semicolon when closing an HTML entity inside text fields (e.g. &amp; or &#039;).
+      if (sep === ';' && /&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]{1,10})$/.test(current)) {
+        current += ch;
+        continue;
+      }
+      cells.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function detectDelimitedSeparator(lines: string[]): string {
+  const first = lines[0].replace(/^\uFEFF/, '').trim();
+  const headerMatch = /^#?(?:id|vid|video_id|title|tl)\s*([;,\t|])/i.exec(first);
+  if (headerMatch) return headerMatch[1];
+
+  const sample = lines.slice(0, 5);
+  const candidates = [';', '|', '\t', ','];
+  let bestSep = ';';
+  let bestScore = -1;
+  for (const sep of candidates) {
+    const counts = sample.map((l) => Math.max(0, splitDelimitedLine(l, sep).length - 1));
+    const minCount = Math.min(...counts);
+    const total = counts.reduce((acc, c) => acc + c, 0);
+    if (total === 0) continue;
+    const score = (minCount > 0 ? 10000 : 0) + minCount * 10 + total;
+    if (score > bestScore) {
+      bestScore = score;
+      bestSep = sep;
+    }
+  }
+  return bestScore >= 0 ? bestSep : first.includes(';') ? ';' : first.includes('|') ? '|' : first.includes('\t') ? '\t' : ',';
+}
+
+const DELIMITED_HEADER_TOKEN_RE =
+  /^(id|video_id|vid|title|tl|url|link|page_url|embed|embed_url|duration|length|dt|thumb|thumb_url|url_thumb|tmb|tmbp|categories|chs|channels|tags|keywords|models|pornstars|stars|username|channel|studio|views|field-views|field_views|rt|rating|rate|trailer|preview|resolution|max_resolution|orientation|description|geo_blocking|full_video|date|added|publish_date)$/i;
+
+interface DelimitedSchemaContext {
+  sep: string;
+  headers: string[];
+  looksLikeHeader: boolean;
+  hasUrlColumns: boolean;
+}
+
+function lineLooksLikeDelimitedHeader(line: string, sep: string): boolean {
+  const cols = splitDelimitedLine(line, sep);
+  if (cols.length > 1 && cols[cols.length - 1] === '') {
+    cols.pop();
+  }
+  const normalized = cols.map(normalizeDelimitedHeader);
+  return (
+    normalized.filter((c) => DELIMITED_HEADER_TOKEN_RE.test(c)).length >= 2 ||
+    /^#?(id|vid|video_id)$/i.test(cols[0] ?? '')
+  );
+}
+
+function createDelimitedSchemaContext(sampleLines: string[]): DelimitedSchemaContext {
+  const first = sampleLines[0];
+  const sep = detectDelimitedSeparator(sampleLines);
+  const rawFirstCols = splitDelimitedLine(first, sep);
+  if (rawFirstCols.length > 1 && rawFirstCols[rawFirstCols.length - 1] === '') {
+    rawFirstCols.pop();
+  }
+  const normalizedFirstCols = rawFirstCols.map(normalizeDelimitedHeader);
+  const looksLikeHeader =
+    normalizedFirstCols.filter((c) => DELIMITED_HEADER_TOKEN_RE.test(c)).length >= 2 ||
+    /^#?(id|vid|video_id)$/i.test(rawFirstCols[0] ?? '');
+
+  const headers = looksLikeHeader
+    ? normalizedFirstCols.map((h, idx) => h || `col_${idx + 1}`)
+    : ['id', 'url', 'title', 'duration', 'thumb_url', 'categories', 'tags', 'models'];
+
+  const hasUrlColumns = headers.some((h) =>
+    /^(url|link|page_url|thumb|tmb|thumb_url|embed|embed_url)$/.test(h),
+  );
+
+  return {sep, headers, looksLikeHeader, hasUrlColumns};
+}
+
+function isNewDelimitedRecordStart(line: string, ctx: DelimitedSchemaContext): boolean {
+  if (ctx.looksLikeHeader && lineLooksLikeDelimitedHeader(line, ctx.sep)) {
+    return true;
+  }
+  const vals = splitDelimitedLine(line, ctx.sep);
+  if (vals.length > 1 && vals[vals.length - 1] === '') {
+    vals.pop();
+  }
+  const minCells = Math.max(4, ctx.headers.length - 2);
+  if (vals.length < minCells) {
+    return false;
+  }
+  const firstCell = (vals[0] ?? '').trim();
+  if (!firstCell || firstCell.length > 128 || /\s/.test(firstCell)) {
+    return false;
+  }
+  if (ctx.hasUrlColumns) {
+    const hasUrlSoon = vals
+      .slice(1, 6)
+      .some((v) => /^(?:https?:\/\/|\/\/|<iframe)/i.test(v.trim()));
+    if (!hasUrlSoon) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function parseDelimitedRowWithContext(line: string, ctx: DelimitedSchemaContext): Record<string, unknown> | null {
+  const vals = splitDelimitedLine(line, ctx.sep);
+  if (vals.length > ctx.headers.length && vals[vals.length - 1] === '') {
+    vals.pop();
+  }
+  if (vals.length < 2) return null;
+  if (
+    ctx.looksLikeHeader &&
+    /^#?(id|vid|video_id)$/i.test(vals[0] ?? '') &&
+    DELIMITED_HEADER_TOKEN_RE.test(normalizeDelimitedHeader(vals[1] ?? ''))
+  ) {
+    return null;
+  }
+
+  const obj: Record<string, unknown> = {};
+  let colIdx = 0;
+  for (let hIdx = 0; hIdx < ctx.headers.length; hIdx++) {
+    const h = ctx.headers[hIdx];
+    const remainingHeaders = ctx.headers.length - 1 - hIdx;
+
+    if (h === 'embed') {
+      const candidate = vals[colIdx] ?? '';
+      const nextHeader = ctx.headers[hIdx + 1];
+      const looksLikeEmbed =
+        candidate.startsWith('<') ||
+        /\/embed\//i.test(candidate) ||
+        (candidate === '' && nextHeader === 'thumb' && vals.length - colIdx > remainingHeaders);
+      if (looksLikeEmbed) {
+        obj[h] = candidate;
+        colIdx += 1;
+      } else {
+        // xHamster export headers often keep #EMBED while omitting the column value when em=3
+        obj[h] = '';
+      }
+      continue;
+    }
+
+    if (h === 'thumb' || h === 'tmb' || h === 'thumb_url') {
+      const primary = vals[colIdx] ?? '';
+      const thumbs: string[] = primary ? [primary] : [];
+      colIdx += 1;
+      const nextHeader = ctx.headers[hIdx + 1];
+      const nextIsPageUrl = nextHeader === 'url' || nextHeader === 'link' || nextHeader === 'page_url';
+      // tcnt=N expands #THUMB into multiple semicolon-separated image URL cells before #URL
+      while (
+        colIdx < vals.length &&
+        (nextIsPageUrl ? vals.length - colIdx > 2 : vals.length - colIdx > remainingHeaders) &&
+        isThumbImageUrl(vals[colIdx])
+      ) {
+        thumbs.push(vals[colIdx]);
+        colIdx += 1;
+      }
+      obj[h] = thumbs[0] ?? '';
+      if (thumbs.length > 0) {
+        obj.thumbs_list = thumbs;
+      }
+      continue;
+    }
+
+    if ((h === 'description' || h === 'desc') && vals.length - colIdx > remainingHeaders + 1) {
+      const takeUntil = Math.max(colIdx + 1, vals.length - remainingHeaders);
+      obj[h] = vals.slice(colIdx, takeUntil).join('; ');
+      colIdx = takeUntil;
+      continue;
+    }
+
+    obj[h] = vals[colIdx] ?? '';
+    colIdx += 1;
+  }
+  return obj;
+}
+
+function reassembleLogicalDelimitedLines(lines: string[], ctx: DelimitedSchemaContext): string[] {
+  const startIdx = ctx.looksLikeHeader ? 1 : 0;
+  const logical: string[] = [];
+  let pending: string | null = null;
+
+  for (let i = startIdx; i < lines.length; i++) {
+    const line = lines[i];
+    if (ctx.looksLikeHeader && lineLooksLikeDelimitedHeader(line, ctx.sep)) {
+      if (pending !== null) {
+        logical.push(pending);
+        pending = null;
+      }
+      continue;
+    }
+    if (pending === null) {
+      pending = line;
+    } else if (isNewDelimitedRecordStart(line, ctx)) {
+      logical.push(pending);
+      pending = line;
+    } else {
+      pending = `${pending} ${line}`;
+    }
+  }
+  if (pending !== null) {
+    logical.push(pending);
+  }
+  return logical;
+}
+
 function parseSimpleDelimitedRows(text: string): Array<Record<string, unknown>> {
   const lines = text
     .split(/\r?\n/)
-    .map((l) => l.trim())
+    .map((l) => l.replace(/^\uFEFF/, '').trim())
     .filter(Boolean);
   if (!lines.length) return [];
 
-  const first = lines[0];
-  const sep = first.includes('|') ? '|' : first.includes(';') ? ';' : first.includes('\t') ? '\t' : ',';
-  const splitLine = (line: string) =>
-    line.split(sep).map((cell) => cell.trim().replace(/^"(.*)"$/, '$1'));
-
-  const firstCols = splitLine(first);
-  const looksLikeHeader = firstCols.some((c) =>
-    /^(id|video_id|title|url|embed|duration|length|thumb|categories|tags|models|username)$/i.test(c),
-  );
-
-  const headers = looksLikeHeader
-    ? firstCols.map((h) => h.toLowerCase())
-    : ['id', 'url', 'title', 'duration', 'thumb_url', 'categories', 'tags', 'models'];
-
-  const startIdx = looksLikeHeader ? 1 : 0;
+  const ctx = createDelimitedSchemaContext(lines.slice(0, 5));
+  const logicalLines = reassembleLogicalDelimitedLines(lines, ctx);
   const rows: Array<Record<string, unknown>> = [];
-  for (let i = startIdx; i < lines.length; i++) {
-    const vals = splitLine(lines[i]);
-    if (vals.length < 2) continue;
-    const obj: Record<string, unknown> = {};
-    for (let j = 0; j < headers.length; j++) {
-      obj[headers[j]] = vals[j] ?? '';
-    }
-    rows.push(obj);
+  for (const logicalLine of logicalLines) {
+    const obj = parseDelimitedRowWithContext(logicalLine, ctx);
+    if (obj) rows.push(obj);
   }
   return rows;
 }
@@ -108,6 +384,12 @@ function extractArrayFromJsonPayload(parsed: unknown): Array<Record<string, unkn
     (obj.data as Record<string, unknown> | undefined)?.models,
     (obj.data as Record<string, unknown> | undefined)?.videos,
     (obj.data as Record<string, unknown> | undefined)?.items,
+    (obj.response as Record<string, unknown> | undefined)?.videos,
+    (obj.response as Record<string, unknown> | undefined)?.items,
+    (obj.payload as Record<string, unknown> | undefined)?.videos,
+    (obj.payload as Record<string, unknown> | undefined)?.items,
+    obj.videoList,
+    obj.list,
   ];
   for (const cand of candidates) {
     if (Array.isArray(cand)) {
@@ -338,20 +620,332 @@ async function* parseUnifiedCamPartnerText(
   }
 }
 
+async function* iterStreamLinesChunked(stream: NodeJS.ReadableStream): AsyncGenerator<string> {
+  const decoder = new TextDecoder('utf-8', {fatal: false});
+  let leftover = '';
+
+  for await (const rawChunk of stream as AsyncIterable<Buffer | Uint8Array | string>) {
+    const chunkText = typeof rawChunk === 'string' ? rawChunk : decoder.decode(rawChunk, {stream: true});
+    const combined = leftover + chunkText;
+    const parts = combined.split(/\r?\n/);
+    leftover = parts.pop() ?? '';
+    for (const part of parts) {
+      const cleaned = part.replace(/^\uFEFF/, '').trim();
+      if (cleaned) yield cleaned;
+    }
+  }
+  const tail = (leftover + decoder.decode()).replace(/^\uFEFF/, '').trim();
+  if (tail) yield tail;
+}
+
+function normalizeVodPartnerItem(
+  item: Record<string, unknown>,
+  ctx: {siteDomain: string; sitePrefix: string; idPrefixMode?: 'domain' | 'raw'},
+): Record<string, unknown> | null {
+  const rawId = String(item.video_id ?? item.id ?? item.vid ?? item['video-id'] ?? item.viewkey ?? '').trim();
+  if (!rawId && /^#?(id|vid|video_id)$/i.test(String(item.title ?? ''))) return null;
+  const url = normalizeUrl(item.url ?? item.link ?? item.page_url ?? item.video_url ?? '');
+  const resolvedRawId = rawId || url.split('/').filter(Boolean).pop() || '';
+  if (!resolvedRawId || /^#?(id|vid|video_id)$/i.test(resolvedRawId)) return null;
+
+  const id = ctx.idPrefixMode === 'raw' ? resolvedRawId : `${ctx.sitePrefix}:${resolvedRawId}`;
+  const title =
+    decodeHtmlEntities(String(item.title ?? item.tl ?? item.video_title ?? item.name ?? '').trim()) ||
+    `Video ${resolvedRawId}`;
+  const lengthSec = parseDurationToSeconds(item.duration ?? item.length_sec ?? item.length ?? item.dt ?? item.dur);
+  const lengthMin = lengthSec > 0 ? formatDurationLabel(lengthSec) : String(item.duration ?? item.dt ?? '');
+  const rawViews = item.views ?? item['field-views'] ?? item.field_views ?? item.views_count ?? item.nb_views ?? 0;
+  const views =
+    typeof rawViews === 'number'
+      ? Number.isFinite(rawViews)
+        ? rawViews
+        : 0
+      : Number(String(rawViews).trim().replace(/[,\s]/g, '')) || 0;
+  const rawRate = item.rating ?? item.rate ?? item.rt ?? item.score ?? 0;
+  const rate =
+    typeof rawRate === 'number'
+      ? Number.isFinite(rawRate)
+        ? rawRate
+        : 0
+      : Number(String(rawRate).trim().replace(/%$/, '').replace(',', '.')) || 0;
+  const added = String(item.publish_date ?? item.added ?? item.date ?? item.upload_date ?? item.dt_added ?? '').trim();
+  const thumb = normalizeUrl(
+    item.default_thumb ?? item.thumb ?? item.thumb_url ?? item.thumbnail ?? item.tmb ?? item.tmbp ?? item.url_thumb ?? item.image_url ?? '',
+  );
+  const thumbsList = Array.isArray(item.thumbs_list)
+    ? item.thumbs_list.map((u) => normalizeUrl(u)).filter(Boolean)
+    : thumb
+      ? [thumb]
+      : [];
+  let embed = normalizeUrl(item.embed_url ?? item.embed ?? item.iframe_url ?? '');
+  if (!embed && ctx.sitePrefix === 'xhamster' && resolvedRawId && !resolvedRawId.includes('/')) {
+    embed = `https://xhamster.com/embed/${resolvedRawId}`;
+  }
+  const isXhamsterRecord =
+    ctx.sitePrefix === 'xhamster' ||
+    item.vid !== undefined ||
+    item.tl !== undefined ||
+    item.tmb !== undefined ||
+    item.max_resolution !== undefined ||
+    item.url_thumb !== undefined;
+
+  const hasSeparateCategoriesField =
+    item.categories !== undefined ||
+    item.category !== undefined ||
+    item.chs !== undefined ||
+    item.channels !== undefined;
+
+  const normalizeXhamsterCategorySource = (src: unknown): unknown => {
+    if (!isXhamsterRecord || typeof src !== 'string') return src;
+    const trimmed = src.trim();
+    if (!trimmed || /[,;|\r\n]/.test(trimmed) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      return src;
+    }
+    return splitXhamsterSpaceSeparatedChannels(trimmed);
+  };
+
+  const primaryCategories = mergeUniqueTagArrays(
+    normalizeXhamsterCategorySource(item.categories),
+    normalizeXhamsterCategorySource(item.category),
+    normalizeXhamsterCategorySource(item.chs),
+    normalizeXhamsterCategorySource(item.channels),
+  );
+  const categories =
+    primaryCategories.length > 0
+      ? primaryCategories
+      : mergeUniqueTagArrays(
+          hasSeparateCategoriesField ? item.channel : normalizeXhamsterCategorySource(item.channel),
+        );
+
+  const normalizeXhamsterTagSource = (src: unknown): unknown => {
+    if (!isXhamsterRecord || typeof src !== 'string') return src;
+    const trimmed = src.trim();
+    if (!trimmed || /[,;|\r\n]/.test(trimmed) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      return src;
+    }
+    const wordCount = trimmed.split(/\s+/).filter(Boolean).length;
+    return wordCount >= 6 ? splitXhamsterSpaceSeparatedChannels(trimmed) : src;
+  };
+
+  const rawTags = mergeUniqueTagArrays(
+    item.tags_list,
+    normalizeXhamsterTagSource(item.tags),
+    normalizeXhamsterTagSource(item.tag),
+    item.keywords,
+  );
+  const tags =
+    rawTags.length > 0 || isXhamsterRecord ? rawTags : categories;
+  const models = mergeUniqueTagArrays(
+    item.pornstars,
+    item.models,
+    item.models_list,
+    item.stars,
+    item.actors,
+  );
+  const quality = String(
+    item.quality ?? item.max_resolution ?? item.resolution ?? (item.hd || item.is_hd ? '720p' : ''),
+  ).trim();
+  const isHd =
+    Boolean(item.hd || item.is_hd) ||
+    /720|1080|1440|2160|4k|hd/i.test(quality) ||
+    tags.some((t) => /^(hd|4k|1080p)$/i.test(t)) ||
+    categories.some((c) => /^(hd|4k|1080p)$/i.test(c));
+
+  const previewUrl = normalizeUrl(item.preview_url ?? item.preview ?? item.trailer ?? item.trailer_url ?? '');
+  const resolvedQuality = quality || (isHd ? '720p' : 'SD');
+  const usernameVal = decodeHtmlEntities(String(item.username ?? item.uploader ?? '').trim());
+  const studioVal = isXhamsterRecord
+    ? decodeHtmlEntities(
+        String(item.studio ?? (hasSeparateCategoriesField ? item.channel ?? '' : '')).trim(),
+      )
+    : decodeHtmlEntities(
+        String(item.studio ?? item.username ?? item.uploader ?? item.channel ?? '').trim(),
+      );
+  const description = decodeHtmlEntities(String(item.description ?? item.desc ?? '').trim());
+  const orientation = String(item.orientation ?? '').trim();
+  const keywordsStr = isXhamsterRecord
+    ? buildXhamsterKeywords({
+        pornstars: models,
+        tags: rawTags,
+        categories,
+      })
+    : tags.join(', ');
+
+  return {
+    id,
+    title,
+    description,
+    url,
+    embed,
+    length_sec: lengthSec,
+    length_min: lengthMin,
+    views,
+    rate,
+    added,
+    categories: categories.join(', '),
+    categories_list: categories,
+    tags: rawTags.join(', '),
+    keywords: keywordsStr,
+    tags_list: rawTags,
+    models: models.join(', '),
+    models_list: models,
+    thumb_url: thumb,
+    thumbs_list: thumbsList,
+    preview_url: previewUrl,
+    quality: resolvedQuality,
+    is_hd: isHd ? 1 : 0,
+    studio: studioVal,
+    orientation,
+    content_source: ctx.sitePrefix,
+    source_site: ctx.siteDomain,
+    api_status: 'active',
+    ...(isXhamsterRecord
+      ? {
+          vid: id,
+          tl: title,
+          tmb: thumb,
+          tmbp: normalizeUrl(item.tmbp ?? item.url_thumb ?? thumb),
+          dt: lengthSec,
+          'field-views': views,
+          rt: rate,
+          trailer: previewUrl,
+          chs: categories.join(', '),
+          pornstars: models.join(', '),
+          resolution: resolvedQuality,
+          username: usernameVal,
+          orientation,
+          geo_blocking: String(item.geo_blocking ?? '').trim(),
+          full_video: String(item.full_video ?? '').trim(),
+        }
+      : {}),
+  };
+}
+
 export async function* iterVodPartnerStream(
   stream: NodeJS.ReadableStream,
   opts: {sourceUrl?: string; siteDomain?: string | null; idPrefixMode?: 'domain' | 'raw'} = {},
 ): AsyncGenerator<Record<string, unknown>> {
-  const rawText = (await readStreamText(stream)).trim();
-  yield* parseVodPartnerText(rawText, opts);
+  const siteDomain =
+    opts.siteDomain ||
+    (opts.sourceUrl ? detectVodPartnerDomain(opts.sourceUrl) : null) ||
+    'redtube.com';
+  const sitePrefix = siteDomain.split('.')[0];
+  const normCtx = {siteDomain, sitePrefix, idPrefixMode: opts.idPrefixMode};
+
+  let mode: 'undecided' | 'buffered' | 'delimited' = 'undecided';
+  const bufferedLines: string[] = [];
+  const sampleLines: string[] = [];
+  let schemaCtx: DelimitedSchemaContext | null = null;
+  let pendingLine: string | null = null;
+  let totalBufferedBytes = 0;
+  const maxBufferedBytes = 64 * 1024 * 1024;
+
+  const emitLine = (rawLogicalLine: string): Record<string, unknown> | null => {
+    if (!schemaCtx) return null;
+    const parsedRow = parseDelimitedRowWithContext(rawLogicalLine, schemaCtx);
+    if (!parsedRow) return null;
+    return normalizeVodPartnerItem(parsedRow, normCtx);
+  };
+
+  for await (const line of iterStreamLinesChunked(stream)) {
+    if (mode === 'undecided') {
+      if (line.startsWith('{') || line.startsWith('[') || line.startsWith('<')) {
+        mode = 'buffered';
+        totalBufferedBytes += Buffer.byteLength(line, 'utf8');
+        bufferedLines.push(line);
+        continue;
+      }
+      mode = 'delimited';
+    }
+
+    if (mode === 'buffered') {
+      totalBufferedBytes += Buffer.byteLength(line, 'utf8');
+      if (totalBufferedBytes > maxBufferedBytes) {
+        throw new Error('Plik feedu JSON/XML przekracza maksymalny limit bufora strumienia (64 MB).');
+      }
+      bufferedLines.push(line);
+      continue;
+    }
+
+    // Delimited streaming mode (CSV/TSV such as partners.xhamster.com/export)
+    if (!schemaCtx) {
+      const quickSep = detectDelimitedSeparator([line]);
+      if (lineLooksLikeDelimitedHeader(line, quickSep)) {
+        schemaCtx = createDelimitedSchemaContext([line]);
+        continue;
+      }
+      sampleLines.push(line);
+      if (sampleLines.length < 2) {
+        continue;
+      }
+      schemaCtx = createDelimitedSchemaContext(sampleLines);
+      const logicalSample = reassembleLogicalDelimitedLines(sampleLines, schemaCtx);
+      sampleLines.length = 0;
+      if (logicalSample.length > 0) {
+        for (let i = 0; i < logicalSample.length - 1; i++) {
+          const out = emitLine(logicalSample[i]);
+          if (out) yield out;
+        }
+        pendingLine = logicalSample[logicalSample.length - 1];
+      }
+      continue;
+    }
+
+    if (schemaCtx.looksLikeHeader && lineLooksLikeDelimitedHeader(line, schemaCtx.sep)) {
+      if (pendingLine !== null) {
+        const out = emitLine(pendingLine);
+        pendingLine = null;
+        if (out) yield out;
+      }
+      continue;
+    }
+
+    if (pendingLine === null) {
+      pendingLine = line;
+      continue;
+    }
+
+    if (isNewDelimitedRecordStart(line, schemaCtx)) {
+      const completed = pendingLine;
+      pendingLine = line;
+      const out = emitLine(completed);
+      if (out) yield out;
+    } else {
+      pendingLine = `${pendingLine} ${line}`;
+    }
+  }
+
+  if (mode === 'buffered' && bufferedLines.length > 0) {
+    yield* parseVodPartnerText(bufferedLines.join('\n'), opts);
+    return;
+  }
+
+  if (mode === 'delimited' && !schemaCtx && sampleLines.length > 0) {
+    schemaCtx = createDelimitedSchemaContext(sampleLines);
+    const logicalSample = reassembleLogicalDelimitedLines(sampleLines, schemaCtx);
+    for (const l of logicalSample) {
+      const out = emitLine(l);
+      if (out) yield out;
+    }
+    return;
+  }
+
+  if (mode === 'delimited' && pendingLine !== null) {
+    const out = emitLine(pendingLine);
+    if (out) yield out;
+  }
 }
 
 export async function* iterVodPartnerFeed(
   filePath: string,
   opts: {sourceUrl?: string; siteDomain?: string | null; idPrefixMode?: 'domain' | 'raw'} = {},
 ): AsyncGenerator<Record<string, unknown>> {
-  const rawText = (await fs.promises.readFile(filePath, 'utf8')).trim();
-  yield* parseVodPartnerText(rawText, opts);
+  const fileStream = fs.createReadStream(filePath, {highWaterMark: 64 * 1024});
+  try {
+    yield* iterVodPartnerStream(fileStream, opts);
+  } finally {
+    fileStream.destroy();
+  }
 }
 
 async function* parseVodPartnerText(
@@ -363,6 +957,7 @@ async function* parseVodPartnerText(
     (opts.sourceUrl ? detectVodPartnerDomain(opts.sourceUrl) : null) ||
     'redtube.com';
   const sitePrefix = siteDomain.split('.')[0];
+  const normCtx = {siteDomain, sitePrefix, idPrefixMode: opts.idPrefixMode};
 
   let rows: Array<Record<string, unknown>> = [];
   if (rawText.startsWith('{') || rawText.startsWith('[')) {
@@ -390,54 +985,7 @@ async function* parseVodPartnerText(
   }
 
   for (const item of rows) {
-    const rawId = String(item.video_id ?? item.id ?? item.viewkey ?? '').trim();
-    const url = normalizeUrl(item.url ?? item.link ?? '');
-    const resolvedRawId = rawId || url.split('/').filter(Boolean).pop() || '';
-    if (!resolvedRawId) continue;
-
-    const id = opts.idPrefixMode === 'raw' ? resolvedRawId : `${sitePrefix}:${resolvedRawId}`;
-    const title = String(item.title ?? '').trim() || `Video ${resolvedRawId}`;
-    const lengthSec = parseDurationToSeconds(item.duration ?? item.length_sec ?? item.length);
-    const lengthMin = lengthSec > 0 ? formatDurationLabel(lengthSec) : String(item.duration ?? '');
-    const views = Number(item.views ?? 0) || 0;
-    const rate = Number(item.rating ?? item.rate ?? 0) || 0;
-    const added = String(item.publish_date ?? item.added ?? item.date ?? '').trim();
-    const thumb = normalizeUrl(item.default_thumb ?? item.thumb ?? item.thumb_url ?? item.thumbnail ?? '');
-    const embed = normalizeUrl(item.embed_url ?? item.embed ?? '');
-    const tags = normalizeTagsArray(item.tags ?? item.keywords);
-    const categories = normalizeTagsArray(item.categories ?? item.category);
-    const models = normalizeTagsArray(item.pornstars ?? item.models ?? item.stars);
-    const quality = String(item.quality ?? (item.hd || item.is_hd ? '720p' : '')).trim();
-    const isHd =
-      Boolean(item.hd || item.is_hd) ||
-      /720|1080|1440|2160|4k|hd/i.test(quality) ||
-      tags.some((t) => /^(hd|4k|1080p)$/i.test(t));
-
-    yield {
-      id,
-      title,
-      description: String(item.description ?? '').trim(),
-      url,
-      embed,
-      length_sec: lengthSec,
-      length_min: lengthMin,
-      views,
-      rate,
-      added,
-      categories: categories.join(', '),
-      categories_list: categories,
-      keywords: tags.join(', '),
-      tags_list: tags,
-      models: models.join(', '),
-      models_list: models,
-      thumb_url: thumb,
-      preview_url: normalizeUrl(item.preview_url ?? item.preview ?? ''),
-      quality: quality || (isHd ? '720p' : 'SD'),
-      is_hd: isHd ? 1 : 0,
-      studio: String(item.studio ?? item.channel ?? '').trim(),
-      content_source: sitePrefix,
-      source_site: siteDomain,
-      api_status: 'active',
-    };
+    const normalized = normalizeVodPartnerItem(item, normCtx);
+    if (normalized) yield normalized;
   }
 }

@@ -1,7 +1,12 @@
 import {Type} from '@google/genai';
 import {listUserVideosForBatch, updateVideoFieldsBatch} from '../src/db/studioRepo.ts';
 import type {BatchScopeFilter} from './bulkProcessor.ts';
-import {getAiClient} from './geminiService.ts';
+import {
+  generateTextWithFreeTierFallback,
+  getAiClient,
+  isFatalGeminiQuotaOrAuthError,
+  normalizeGeminiError,
+} from './geminiService.ts';
 import {type JobState, taskQueue} from './taskQueue.ts';
 
 export interface AiSeoRewriteResult {
@@ -49,26 +54,30 @@ export async function rewriteSingleRecordSeo(
     .filter(Boolean)
     .join('\n');
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: prompt,
-    config: {
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          seo_title: {type: Type.STRING, description: 'Unikalny tytuł SEO mieszczący się w limicie znaków.'},
-          seo_description: {type: Type.STRING, description: 'Unikalny opis SEO katalogu.'},
-          seo_keywords: {
-            type: Type.ARRAY,
-            items: {type: Type.STRING},
-            description: '5–8 czystych słów kluczowych SEO.',
+  const {result: response} = await generateTextWithFreeTierFallback(
+    (model) =>
+      ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              seo_title: {type: Type.STRING, description: 'Unikalny tytuł SEO mieszczący się w limicie znaków.'},
+              seo_description: {type: Type.STRING, description: 'Unikalny opis SEO katalogu.'},
+              seo_keywords: {
+                type: Type.ARRAY,
+                items: {type: Type.STRING},
+                description: '5–8 czystych słów kluczowych SEO.',
+              },
+            },
+            required: ['seo_title', 'seo_description', 'seo_keywords'],
           },
         },
-        required: ['seo_title', 'seo_description', 'seo_keywords'],
-      },
-    },
-  });
+      }),
+    {endpoint: 'gemini/aiSeoRewrite'},
+  );
 
   const parsed = JSON.parse((response.text ?? '{}').trim()) as {
     seo_title?: string;
@@ -170,7 +179,10 @@ export async function enqueueAiSeoRewriteJob(
           } else {
             ctx.state.skipped_count += 1;
           }
-        } catch {
+        } catch (err) {
+          if (isFatalGeminiQuotaOrAuthError(err)) {
+            throw normalizeGeminiError(err);
+          }
           ctx.state.skipped_count += 1;
         }
         ctx.state.pages_processed = ctx.state.fetched_count;

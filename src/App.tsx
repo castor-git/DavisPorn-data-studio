@@ -1,10 +1,13 @@
 import {ArrowLeft, Database, Download, Layers, LogOut, Menu, X} from 'lucide-react';
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {apiFetch, authorizedDownload} from './api';
+import {ActiveImportsFloatingModal} from './components/ActiveImportsFloatingModal';
 import {BulkStudio} from './components/BulkStudio';
 import {Dashboard} from './components/Dashboard';
-import {DatabaseExplorer} from './components/DatabaseExplorer';
+import {DatabaseExplorer, type DatabaseFocusRequest} from './components/DatabaseExplorer';
+import {ErrorBoundary} from './components/ErrorBoundary';
 import {GeminiWorkspace} from './components/GeminiWorkspace';
+import {GlobalSearchBar, type GlobalSearchModelHit, type GlobalSearchVideoHit} from './components/GlobalSearchBar';
 import {GoogleSignInButton} from './components/GoogleSignInButton';
 import {GoogleWorkspaceHub} from './components/GoogleWorkspaceHub';
 import {ImportStudio} from './components/ImportStudio';
@@ -12,9 +15,13 @@ import {JobHistory} from './components/JobHistory';
 import {ModelsDirectory} from './components/ModelsDirectory';
 import {PlatformAdminHub} from './components/PlatformAdminHub';
 import {SchemaAndTemplates} from './components/SchemaAndTemplates';
+import {TaskNotificationToastContainer} from './components/TaskNotificationToastContainer';
+import {BottomLogsAndMonitorDock} from './components/BottomLogsAndMonitorDock';
 import {AuthProvider, useAuth} from './lib/authContext';
 import {JobState, MappingRule, MappingTemplate, SchemaColumn} from './types';
-import {formatMonitorEndpoint} from './utils/importMonitorUtils';
+import type {UserPreferencesDto} from '../shared/userPreferences';
+import {formatUiErrorMessage} from './utils/apiErrorFormat';
+import {formatJobFeedName} from './utils/importMonitorUtils';
 import {
   detectNewlyFinishedJobsForWebNotification,
   notifiedTerminalJobIds,
@@ -59,6 +66,8 @@ function StudioShell() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [columns, setColumns] = useState<SchemaColumn[]>([]);
   const [templates, setTemplates] = useState<MappingTemplate[]>([]);
+  const [userPreferences, setUserPreferences] = useState<UserPreferencesDto | null>(null);
+  const [databaseFocusRequest, setDatabaseFocusRequest] = useState<DatabaseFocusRequest | null>(null);
   const [bulkScopeIds, setBulkScopeIds] = useState<string[]>([]);
   const [externalSeed, setExternalSeed] = useState<{
     mapping: MappingRule[];
@@ -121,15 +130,66 @@ function StudioShell() {
     }
   }, [user, notify]);
 
+  const refreshPreferences = useCallback(async () => {
+    if (!user) return;
+    try {
+      const res = await apiFetch<{preferences: UserPreferencesDto}>('/api/platform/preferences');
+      if (res.preferences) {
+        setUserPreferences(res.preferences);
+      }
+    } catch {
+      // non-fatal preference load fallback
+    }
+  }, [user]);
+
+  const handleSaveUserPreferences = useCallback(
+    async (
+      patch: Partial<UserPreferencesDto>,
+      opts: {syncSchemaColumns?: boolean; silent?: boolean} = {},
+    ): Promise<UserPreferencesDto | null> => {
+      if (!user) return null;
+      const merged = {
+        ...(userPreferences || {}),
+        ...patch,
+        sync_schema_columns: Boolean(opts.syncSchemaColumns),
+      };
+      try {
+        const res = await apiFetch<{preferences: UserPreferencesDto}>('/api/platform/preferences', {
+          method: 'PUT',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(merged),
+        });
+        if (res.preferences) {
+          setUserPreferences(res.preferences);
+        }
+        if (opts.syncSchemaColumns) {
+          void refreshSchema();
+        }
+        if (!opts.silent) {
+          notify('Zapisano preferencje użytkownika.', 'ok');
+        }
+        return res.preferences || null;
+      } catch (err) {
+        if (!opts.silent) {
+          notify((err as Error).message, 'err');
+        }
+        return null;
+      }
+    },
+    [user, userPreferences, refreshSchema, notify],
+  );
+
   useEffect(() => {
     if (user) {
       void refreshSchema();
       void refreshTemplates();
+      void refreshPreferences();
     } else {
       setColumns([]);
       setTemplates([]);
+      setUserPreferences(null);
     }
-  }, [user, refreshSchema, refreshTemplates]);
+  }, [user, refreshSchema, refreshTemplates, refreshPreferences]);
 
   useEffect(() => {
     if (user && (activeTab === 'database' || activeTab === 'bulk' || activeTab === 'import')) {
@@ -149,7 +209,11 @@ function StudioShell() {
     }
 
     let cancelled = false;
+    let inFlight = false;
     const pollBackgroundJobs = async () => {
+      if (cancelled || inFlight) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      inFlight = true;
       try {
         const res = await apiFetch<{jobs?: JobState[]}>('/api/jobs?limit=30');
         if (cancelled) return;
@@ -164,15 +228,15 @@ function StudioShell() {
         for (const job of newlyFinished) {
           sendImportJobWebNotification(job, notifiedTerminalJobIds);
           if (activeTab !== 'import') {
-            const label = formatMonitorEndpoint(job.endpoint);
+            const label = formatJobFeedName(job);
             if (job.status === 'completed') {
               notify(
-                `Zadanie #${job.job_id.slice(0, 8)} (${label}) ukończone — dodano ${job.inserted_count}.`,
+                `Zadanie ${label} (#${job.job_id.slice(0, 8)}) ukończone — dodano ${job.inserted_count}.`,
                 'ok',
               );
             } else {
               notify(
-                `Zadanie #${job.job_id.slice(0, 8)} (${label}) przerwane błędem: ${job.error_message || 'błąd API'}.`,
+                `Zadanie ${label} (#${job.job_id.slice(0, 8)}) przerwane błędem: ${formatUiErrorMessage(job.error_message, 'błąd API')}.`,
                 'err',
               );
             }
@@ -190,13 +254,15 @@ function StudioShell() {
         bgJobsInitializedRef.current = true;
       } catch {
         // silent background check
+      } finally {
+        inFlight = false;
       }
     };
 
     void pollBackgroundJobs();
     const timer = window.setInterval(() => {
       void pollBackgroundJobs();
-    }, 6000);
+    }, 15000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -228,6 +294,23 @@ function StudioShell() {
     void refreshSchema();
     handleSelectTab('queue');
     notify(`Dodano zadanie #${job.job_id} do kolejki zadań.`, 'ok');
+  }
+
+  function handleGlobalSelectVideo(video: GlobalSearchVideoHit) {
+    setDatabaseFocusRequest({
+      query: video.external_id || video.title,
+      externalId: video.external_id,
+      nonce: Date.now(),
+    });
+    handleSelectTab('database');
+    notify(`Przejście do rekordu ${video.external_id}.`, 'info');
+  }
+
+  function handleGlobalSelectModel(model: GlobalSearchModelHit) {
+    syncModelUrl(model.slug);
+    setActiveTab('models');
+    setMobileMenuOpen(false);
+    notify(`Otwarto profil modelki: ${model.display_name}.`, 'info');
   }
 
   if (loading) {
@@ -315,8 +398,15 @@ function StudioShell() {
             })}
           </nav>
 
-          {/* Zone 3: Desktop Actions + Mobile/Tablet Menu Trigger */}
+          {/* Zone 3: Global Search + Desktop Actions + Mobile/Tablet Menu Trigger */}
           <div className="flex items-center gap-2 shrink-0">
+            <div className="hidden md:block">
+              <GlobalSearchBar
+                onSelectVideo={handleGlobalSelectVideo}
+                onSelectModel={handleGlobalSelectModel}
+                onNotify={notify}
+              />
+            </div>
             <button
               type="button"
               onClick={() =>
@@ -324,7 +414,7 @@ function StudioShell() {
                   notify(err.message, 'err'),
                 )
               }
-              className="hidden items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 whitespace-nowrap shrink-0 sm:inline-flex cursor-pointer"
+              className="hidden items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 whitespace-nowrap shrink-0 sm:inline-flex cursor-pointer"
             >
               <Download className="h-3.5 w-3.5" />
               Eksportuj CSV
@@ -353,7 +443,15 @@ function StudioShell() {
 
         {/* Mobile / Tablet Navigation Drawer */}
         {mobileMenuOpen && (
-          <div className="border-t border-slate-200 bg-white px-4 py-3 shadow-md xl:hidden">
+          <div className="border-t border-slate-200 bg-white px-4 py-3 shadow-md xl:hidden space-y-3">
+            <div className="md:hidden">
+              <GlobalSearchBar
+                compact
+                onSelectVideo={handleGlobalSelectVideo}
+                onSelectModel={handleGlobalSelectModel}
+                onNotify={notify}
+              />
+            </div>
             <nav aria-label="Nawigacja mobilna" className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
               {NAV_ITEMS.map((item) => {
                 const isActive = activeTab === item.key || (activeTab === 'schema' && previousTab === item.key);
@@ -406,90 +504,136 @@ function StudioShell() {
 
       {/* Main Content Container */}
       <main className="mx-auto max-w-[1440px] px-4 py-5 sm:px-6 sm:py-7">
-        {activeTab === 'dashboard' && (
-          <Dashboard
-            onNotify={notify}
-            onGoToImport={() => handleSelectTab('import')}
-            onGoToDatabase={() => handleSelectTab('database')}
-            onGoToQueue={() => handleSelectTab('queue')}
-          />
-        )}
-        {activeTab === 'import' && (
-          <ImportStudio
-            columns={columns}
-            templates={templates}
-            externalMappingSeed={externalSeed}
-            onRefreshTemplates={refreshTemplates}
-            onOpenSchema={() => handleOpenSchema('import')}
-            onOpenQueue={() => handleSelectTab('queue')}
-            onNotify={notify}
-          />
-        )}
-        {activeTab === 'database' && (
-          <DatabaseExplorer
-            columns={columns}
-            onGoToImport={() => handleSelectTab('import')}
-            onOpenSchema={() => handleOpenSchema('database')}
-            onSendToBulk={handleSendToBulk}
-            onNotify={notify}
-          />
-        )}
-        {activeTab === 'models' && (
-          <ModelsDirectory
-            initialSlug={selectedModelSlug}
-            onSelectSlug={syncModelUrl}
-            onGoToImport={() => handleSelectTab('import')}
-            onNotify={notify}
-          />
-        )}
-        {activeTab === 'bulk' && (
-          <BulkStudio
-            columns={columns}
-            selectedExternalIds={bulkScopeIds}
-            onSetSelectedIds={setBulkScopeIds}
-            onClearSelectedIds={() => setBulkScopeIds([])}
-            onJobEnqueued={handleBulkJobEnqueued}
-            onRefreshSchema={refreshSchema}
-            onOpenSchema={() => handleOpenSchema('bulk')}
-            onNotify={notify}
-          />
-        )}
-        {activeTab === 'gemini' && <GeminiWorkspace onNotify={notify} />}
-        {activeTab === 'workspace' && <GoogleWorkspaceHub onNotify={notify} />}
-        {activeTab === 'queue' && <JobHistory onNotify={notify} />}
-        {activeTab === 'platform' && <PlatformAdminHub onNotify={notify} />}
-        {activeTab === 'schema' && (
-          <div className="space-y-6">
-            <div>
-              <button
-                type="button"
-                onClick={() => handleSelectTab(previousTab)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-              >
-                <ArrowLeft className="h-3.5 w-3.5" />
-                Wróć do:{' '}
-                {previousTab === 'import'
-                  ? 'Import i Feedy'
-                  : previousTab === 'bulk'
-                    ? 'Akcje Masowe'
-                    : 'Eksplorator Bazy'}
-              </button>
-            </div>
-            <SchemaAndTemplates
+        <ErrorBoundary
+          resetKey={activeTab}
+          title="Nie udało się wyrenderować wybranej zakładki"
+          onReturnHome={activeTab !== 'dashboard' ? () => handleSelectTab('dashboard') : undefined}
+        >
+          {activeTab === 'dashboard' && (
+            <Dashboard
+              onNotify={notify}
+              onGoToImport={() => handleSelectTab('import')}
+              onGoToDatabase={(tagOrSource?: string) => {
+                if (tagOrSource) {
+                  const isSource = /\.(com|net|org|xxx)$/i.test(tagOrSource);
+                  setDatabaseFocusRequest({
+                    query: '',
+                    tag: !isSource ? tagOrSource : undefined,
+                    sourceSite: isSource ? tagOrSource : undefined,
+                    nonce: Date.now(),
+                  });
+                }
+                handleSelectTab('database');
+              }}
+              onGoToQueue={() => handleSelectTab('queue')}
+              onGoToAdmin={() => handleSelectTab('platform')}
+            />
+          )}
+          {activeTab === 'import' && (
+            <ImportStudio
               columns={columns}
               templates={templates}
-              onRefreshSchema={refreshSchema}
+              externalMappingSeed={externalSeed}
+              userPreferences={userPreferences}
+              onSavePreferences={handleSaveUserPreferences}
               onRefreshTemplates={refreshTemplates}
-              onUseTemplate={handleUseTemplate}
+              onOpenSchema={() => handleOpenSchema('import')}
+              onOpenQueue={() => handleSelectTab('queue')}
               onNotify={notify}
             />
-          </div>
-        )}
+          )}
+          {activeTab === 'database' && (
+            <DatabaseExplorer
+              columns={columns}
+              focusRequest={databaseFocusRequest}
+              userPreferences={userPreferences}
+              onSaveDefaultColumns={async (visibleCols) => {
+                await handleSaveUserPreferences(
+                  {default_visible_columns: visibleCols},
+                  {syncSchemaColumns: true},
+                );
+              }}
+              onGoToImport={() => handleSelectTab('import')}
+              onOpenSchema={() => handleOpenSchema('database')}
+              onSendToBulk={handleSendToBulk}
+              onNotify={notify}
+            />
+          )}
+          {activeTab === 'models' && (
+            <ModelsDirectory
+              initialSlug={selectedModelSlug}
+              onSelectSlug={syncModelUrl}
+              onGoToImport={() => handleSelectTab('import')}
+              onNotify={notify}
+            />
+          )}
+          {activeTab === 'bulk' && (
+            <BulkStudio
+              columns={columns}
+              selectedExternalIds={bulkScopeIds}
+              onSetSelectedIds={setBulkScopeIds}
+              onClearSelectedIds={() => setBulkScopeIds([])}
+              onJobEnqueued={handleBulkJobEnqueued}
+              onRefreshSchema={refreshSchema}
+              onOpenSchema={() => handleOpenSchema('bulk')}
+              onNotify={notify}
+            />
+          )}
+          {activeTab === 'gemini' && <GeminiWorkspace onNotify={notify} />}
+          {activeTab === 'workspace' && <GoogleWorkspaceHub onNotify={notify} />}
+          {activeTab === 'queue' && <JobHistory onNotify={notify} />}
+          {activeTab === 'platform' && (
+            <PlatformAdminHub
+              columns={columns}
+              templates={templates}
+              userPreferences={userPreferences}
+              onSavePreferences={handleSaveUserPreferences}
+              onGoToDatabase={(sourceSite?: string) => {
+                if (sourceSite) {
+                  setDatabaseFocusRequest({
+                    query: '',
+                    sourceSite,
+                    nonce: Date.now(),
+                  });
+                }
+                handleSelectTab('database');
+              }}
+              onNotify={notify}
+            />
+          )}
+          {activeTab === 'schema' && (
+            <div className="space-y-6">
+              <div>
+                <button
+                  type="button"
+                  onClick={() => handleSelectTab(previousTab)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  Wróć do:{' '}
+                  {previousTab === 'import'
+                    ? 'Import i Feedy'
+                    : previousTab === 'bulk'
+                      ? 'Akcje Masowe'
+                      : 'Eksplorator Bazy'}
+                </button>
+              </div>
+              <SchemaAndTemplates
+                columns={columns}
+                templates={templates}
+                onRefreshSchema={refreshSchema}
+                onRefreshTemplates={refreshTemplates}
+                onUseTemplate={handleUseTemplate}
+                onNotify={notify}
+              />
+            </div>
+          )}
+        </ErrorBoundary>
       </main>
 
-      {/* Toast Notifications */}
+      {/* Toast Notifications (bottom-left so bottom-right active imports modal stays unobstructed) */}
       {toasts.length > 0 && (
-        <div className="fixed bottom-4 right-4 left-4 z-50 flex flex-col gap-2 sm:left-auto sm:max-w-sm">
+        <div className="fixed bottom-4 left-4 right-4 z-50 flex flex-col gap-2 sm:right-auto sm:max-w-sm">
           {toasts.map((t) => (
             <div
               key={t.id}
@@ -506,14 +650,29 @@ function StudioShell() {
           ))}
         </div>
       )}
+      {/* Bottom-Right Collapsible Active Imports Floating Modal */}
+      <ActiveImportsFloatingModal
+        onOpenQueue={() => handleSelectTab('queue')}
+        onNotify={notify}
+      />
+      {/* Top-Right Background Task Completion Notifications */}
+      <TaskNotificationToastContainer onGoToQueue={() => handleSelectTab('queue')} />
+
+      {/* Bottom Pinned LogViewer & ImportMonitor Dock */}
+      <BottomLogsAndMonitorDock
+        onNotify={notify}
+        onOpenQueue={() => handleSelectTab('queue')}
+      />
     </div>
   );
 }
 
 export default function App() {
   return (
-    <AuthProvider>
-      <StudioShell />
-    </AuthProvider>
+    <ErrorBoundary title="Błąd aplikacji Davis Porn Feed Importer">
+      <AuthProvider>
+        <StudioShell />
+      </AuthProvider>
+    </ErrorBoundary>
   );
 }

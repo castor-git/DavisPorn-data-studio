@@ -182,14 +182,14 @@ export interface BongacamsPreset {
 export const BONGACAMS_PRESETS: BongacamsPreset[] = [
   {
     id: 'bongacams-api-v2-all',
-    label: 'API v2 Pokoje Online — Wszystkie (JSON, limit=100)',
+    label: 'API v2 Pokoje Online — Wszystkie (JSON, pełna lista, limit=0)',
     config: {
       mode: 'api_v2',
       campaignId: BONGACAMS_DEFAULT_CAMPAIGN,
       clientIp: BONGACAMS_DEFAULT_CLIENT_IP,
       section: 'all',
       sort: 'rank',
-      apiLimit: 100,
+      apiLimit: 0,
     },
   },
   {
@@ -206,42 +206,42 @@ export const BONGACAMS_PRESETS: BongacamsPreset[] = [
   },
   {
     id: 'bongacams-api-v2-straight',
-    label: 'API v2 Pokoje Online — Kobiety / Straight (JSON)',
+    label: 'API v2 Pokoje Online — Kobiety / Straight (JSON, pełna lista)',
     config: {
       mode: 'api_v2',
       campaignId: BONGACAMS_DEFAULT_CAMPAIGN,
       clientIp: BONGACAMS_DEFAULT_CLIENT_IP,
       section: 'straight',
       sort: 'rank',
-      apiLimit: 100,
+      apiLimit: 0,
     },
   },
   {
     id: 'bongacams-api-v2-couples',
-    label: 'API v2 Pokoje Online — Pary / Couples (JSON)',
+    label: 'API v2 Pokoje Online — Pary / Couples (JSON, pełna lista)',
     config: {
       mode: 'api_v2',
       campaignId: BONGACAMS_DEFAULT_CAMPAIGN,
       clientIp: BONGACAMS_DEFAULT_CLIENT_IP,
       section: 'couples',
       sort: 'rank',
-      apiLimit: 100,
+      apiLimit: 0,
     },
   },
   {
     id: 'bongacams-api-json',
-    label: 'API v1 Pokoje Online — JSON (api_v=1)',
-    config: {mode: 'api', campaignId: BONGACAMS_DEFAULT_CAMPAIGN, apiFormat: 'json', apiLimit: 100},
+    label: 'API v1 Pokoje Online — JSON (api_v=1, maks. 1000 wg źródła)',
+    config: {mode: 'api', campaignId: BONGACAMS_DEFAULT_CAMPAIGN, apiFormat: 'json', apiLimit: 1000},
   },
   {
     id: 'bongacams-api-xml',
-    label: 'API v1 Pokoje Online — XML (api_v=1)',
-    config: {mode: 'api', campaignId: BONGACAMS_DEFAULT_CAMPAIGN, apiFormat: 'xml', apiLimit: 100},
+    label: 'API v1 Pokoje Online — XML (api_v=1, maks. 1000 wg źródła)',
+    config: {mode: 'api', campaignId: BONGACAMS_DEFAULT_CAMPAIGN, apiFormat: 'xml', apiLimit: 1000},
   },
   {
     id: 'bongacams-api-yaml',
-    label: 'API v1 Pokoje Online — YAML (api_v=1)',
-    config: {mode: 'api', campaignId: BONGACAMS_DEFAULT_CAMPAIGN, apiFormat: 'yaml', apiLimit: 100},
+    label: 'API v1 Pokoje Online — YAML (api_v=1, maks. 1000 wg źródła)',
+    config: {mode: 'api', campaignId: BONGACAMS_DEFAULT_CAMPAIGN, apiFormat: 'yaml', apiLimit: 1000},
   },
   {
     id: 'bongacams-video-csv',

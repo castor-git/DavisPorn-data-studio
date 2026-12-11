@@ -1,5 +1,12 @@
+import {getDavispornDb, isDavispornPgConfigured} from '../src/db/index.ts';
+import {getFullPerformerDetail} from '../src/db/performerRepo.ts';
 import {listAllUserVideosForModels} from '../src/db/studioRepo.ts';
-import type {ModelBioAttribute, ModelProfileDto, ModelSummaryDto} from '../src/types.ts';
+import type {
+  FullPerformerDetailDto,
+  ModelBioAttribute,
+  ModelProfileDto,
+  ModelSummaryDto,
+} from '../src/types.ts';
 import {
   type BongacamsDictBundle,
   getBongacamsDictBundle,
@@ -173,6 +180,19 @@ function extractModelKeysFromRow(
     }
   }
 
+  const isStarProfile = String(raw.record_type || '').toLowerCase() === 'star_profile';
+  if (isStarProfile) {
+    const starName = String(
+      row.display_name || raw.star_name || raw.name || row.title || raw.title || '',
+    ).trim();
+    if (starName) {
+      const k = starName.toLowerCase();
+      if (!results.has(k)) {
+        results.set(k, {key: k, displayName: starName});
+      }
+    }
+  }
+
   const performerTokens = [
     ...splitTokens(row.pornstars),
     ...splitTokens(raw.models),
@@ -266,7 +286,10 @@ export function aggregateModelSubpages(
         acc.liveRoomsCount += 1;
         if (isActiveRoom) acc.hasLiveActiveRoom = true;
       } else if (isStarProfile) {
-        const reportedTotal = Number(raw.videos_count_all ?? 0);
+        for (const aliasTok of splitTokens(row.aliases)) {
+          acc.displayNames.add(aliasTok);
+        }
+        const reportedTotal = Number(row.reported_video_count ?? raw.videos_count_all ?? raw.total_videos ?? 0);
         if (Number.isFinite(reportedTotal) && reportedTotal > 0) {
           setBio(acc, 'pornhub_videos_count', 'Filmów w katalogu źródłowym', String(Math.round(reportedTotal)));
         }
@@ -293,7 +316,7 @@ export function aggregateModelSubpages(
       }
 
       const primaryThumb = normalizeUrlField(row.thumb_url ?? raw.thumb_url);
-      const profileImg = normalizeUrlField(raw.profile_image);
+      const profileImg = normalizeUrlField(row.profile_image ?? raw.profile_image ?? raw.star_thumb);
       const liveThumb = normalizeUrlField(
         raw.thumbnail_image_big_live ?? raw.thumbnail_image_big ?? primaryThumb,
       );
@@ -309,6 +332,7 @@ export function aggregateModelSubpages(
       for (const candidate of [
         primaryThumb,
         profileImg,
+        normalizeUrlField(row.sample_frame ?? raw.video_thumb_sample),
         normalizeUrlField(raw.thumbnail_image_big_live),
         normalizeUrlField(raw.thumbnail_image_big),
         normalizeUrlField(raw.thumbnail_image_medium),
@@ -323,7 +347,9 @@ export function aggregateModelSubpages(
       const chatUrl = normalizeUrlField(
         raw.chat_url_on_home_page ?? raw.chat_url ?? raw.chat_room_url ?? rowUrl,
       );
-      const profilePageUrl = normalizeUrlField(raw.profile_page_url ?? (isStarProfile ? rowUrl : null));
+      const profilePageUrl = normalizeUrlField(
+        row.profile_url ?? raw.profile_page_url ?? raw.star_url ?? (isStarProfile ? rowUrl : null),
+      );
       if (chatUrl && (!acc.chatUrl || isActiveRoom)) acc.chatUrl = chatUrl;
       if (profilePageUrl && (!acc.profileUrl || isStarProfile)) acc.profileUrl = profilePageUrl;
 
@@ -643,11 +669,100 @@ export function computeRelatedModels(
   });
 }
 
+export function convertDavispornPerformerToModelProfile(
+  detail: FullPerformerDetailDto,
+): ModelProfileDto {
+  const p = detail.performer;
+  const prof = detail.profile;
+  const avatar = detail.media_assets.find((m) => m.role === 'avatar')?.url || null;
+  const thumb = detail.media_assets.find((m) => m.role === 'thumbnail')?.url || null;
+  const gallery = detail.media_assets
+    .filter((m) => m.role === 'gallery' || m.role === 'sample_frame')
+    .map((m) => m.url);
+  const categories = detail.terms.filter((t) => t.kind === 'category').map((t) => t.raw_name);
+  const tags = detail.terms.filter((t) => t.kind === 'tag').map((t) => t.raw_name);
+  const sites = Array.from(
+    new Set(detail.source_performers.map((sp) => sp.provider_name || sp.provider_code || '').filter(Boolean)),
+  );
+
+  const facts = prof?.facts || {};
+  const bioAttrs: ModelBioAttribute[] = [];
+  for (const [k, v] of Object.entries(facts)) {
+    if (v !== undefined && v !== null && v !== '') {
+      bioAttrs.push({
+        key: k,
+        label: k.replace(/_/g, ' '),
+        value: typeof v === 'object' ? JSON.stringify(v) : String(v),
+      });
+    }
+  }
+
+  const primarySp = detail.source_performers[0];
+  const isLive = detail.source_performers.some((sp) => sp.availability_status === 'active');
+
+  return {
+    slug: p.slug,
+    subpage_url: `?model=${encodeURIComponent(p.slug)}`,
+    username: primarySp?.username || p.slug,
+    display_name: p.display_name,
+    aliases: prof?.aliases || [],
+    status: isLive ? 'active' : p.status === 'published' ? 'catalog' : 'offline',
+    is_live: isLive,
+    is_hd: false,
+    is_vibratoy: false,
+    gender: primarySp?.gender_raw ?? null,
+    age: null,
+    country: primarySp?.country_code ?? null,
+    region: primarySp?.location_text ?? null,
+    source_sites: sites,
+    avatar_url: avatar,
+    live_thumb_url: thumb,
+    chat_url: primarySp?.profile_url ?? null,
+    profile_url: prof?.canonical_url ?? primarySp?.profile_url ?? null,
+    hls_playlist_url: null,
+    members_count: 0,
+    views_total: detail.stats.total_reported_videos,
+    records_count: detail.stats.total_reported_videos || detail.source_performers.length,
+    live_rooms_count: 0,
+    videos_count: detail.stats.associated_videos_count,
+    tags,
+    categories,
+    languages: primarySp?.languages || [],
+    gallery_thumbs: gallery,
+    embed_urls: [],
+    turns_on: null,
+    turns_off: null,
+    social_networks: prof?.social_links || {},
+    bio: bioAttrs,
+    items: detail.video_links.map((vl) => ({
+      external_id: vl.video_external_id || String(vl.source_video_id),
+      title: vl.video_title || `Wideo ${vl.source_video_id}`,
+      source_site: sites[0] || 'DavisPorn',
+    })),
+    updated_at: p.updated_at,
+  };
+}
+
 export async function getUserModelSubpageBySlug(
   userUid: string,
   slugOrName: string,
   lang = 'pl',
 ): Promise<ModelProfileDto | null> {
+  // First check if a canonical Davisporn performer profile exists in PostgreSQL
+  if (isDavispornPgConfigured()) {
+    try {
+      const db = getDavispornDb();
+      if (db) {
+        const detail = await getFullPerformerDetail(db, slugOrName);
+        if (detail) {
+          return convertDavispornPerformerToModelProfile(detail);
+        }
+      }
+    } catch {
+      // fallback to studio rows
+    }
+  }
+
   const rows = await listAllUserVideosForModels(userUid);
   const cleanLang = lang === 'en' ? 'en' : 'pl';
   const hasBongacams = rows.some((r) => String(r.external_id || '').startsWith('bongacams:') || String(r.source_site || '').includes('bongacams'));

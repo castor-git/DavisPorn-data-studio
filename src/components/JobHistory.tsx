@@ -7,17 +7,43 @@ import {
   CheckCircle2,
   Clock,
   Download,
+  FastForward,
   Pause,
+  Pencil,
   Play,
   RefreshCw,
   RotateCcw,
+  Search,
   Square,
   Trash2,
   Undo2,
+  X,
   XCircle,
 } from 'lucide-react';
-import {FormEvent, useCallback, useEffect, useState} from 'react';
+import {FormEvent, useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Legend,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import {GroupedTemplateOptions} from './common/GroupedTemplateOptions';
+import {SmartTableColumnsButton, SmartTableTh} from './common/SmartTableControls';
 import {ImportMonitor} from './ImportMonitor';
+import {deriveFeedLabel} from '../../shared/feedLabeling';
+import {formatUiErrorMessage} from '../utils/apiErrorFormat';
+import {calculateJobProgressPct} from '../utils/importMonitorUtils';
+import {type SmartColumnDef, useSmartTable} from '../utils/useSmartTable';
+import {
+  buildQueueStatsAndTimeline,
+  type QueueTimelineDayPoint,
+  readStoredJobHistoryAutoRefresh5s,
+  writeStoredJobHistoryAutoRefresh5s,
+} from '../utils/jobHistoryMetrics';
 import {
   BONGACAMS_DEFAULT_CAMPAIGN,
   BONGACAMS_DEFAULT_CLIENT_IP,
@@ -110,6 +136,44 @@ function StatusLabel({status}: {status: string}) {
   );
 }
 
+function QueueTimelineTooltip({
+  active,
+  payload,
+}: {
+  active?: boolean;
+  payload?: Array<{payload: QueueTimelineDayPoint}>;
+}) {
+  if (!active || !payload?.length) return null;
+  const d = payload[0].payload;
+  return (
+    <div className="rounded-lg border border-slate-200 bg-white p-3 text-xs shadow-md">
+      <p className="font-semibold text-slate-900">{d.date}</p>
+      <div className="mt-1.5 space-y-1 tabular-nums text-slate-700">
+        <p className="flex items-center justify-between gap-4">
+          <span>Ukończone zadania:</span>
+          <strong className="font-mono text-emerald-700">{d.completed}</strong>
+        </p>
+        <p className="flex items-center justify-between gap-4">
+          <span>Błędne zadania:</span>
+          <strong className="font-mono text-rose-700">{d.failed}</strong>
+        </p>
+        {d.cancelled > 0 && (
+          <p className="flex items-center justify-between gap-4">
+            <span>Anulowane:</span>
+            <strong className="font-mono text-slate-600">{d.cancelled}</strong>
+          </p>
+        )}
+        <p className="flex items-center justify-between gap-4 border-t border-slate-100 pt-1 text-[11px] text-slate-500">
+          <span>Dodane / zaktualizowane wideo:</span>
+          <span className="font-mono">
+            {(d.insertedRecords + d.updatedRecords).toLocaleString('pl-PL')}
+          </span>
+        </p>
+      </div>
+    </div>
+  );
+}
+
 export function JobHistory({onNotify}: JobHistoryProps) {
   const [paused, setPaused] = useState(false);
   const [activeQueue, setActiveQueue] = useState<JobState[]>([]);
@@ -137,7 +201,7 @@ export function JobHistory({onNotify}: JobHistoryProps) {
   const [kvsDays, setKvsDays] = useState('1');
   const [kvsOnlyHd, setKvsOnlyHd] = useState(false);
   const [kvsCategories, setKvsCategories] = useState('');
-  const [kvsMaxPages, setKvsMaxPages] = useState('1');
+  const [kvsMaxPages, setKvsMaxPages] = useState('');
 
   // XVideos & Pornhub preset fields
   const [xvideosPresetId, setXvideosPresetId] = useState(XVIDEOS_FEED_PRESETS[0]?.id || 'xvideos-week-gz');
@@ -148,7 +212,7 @@ export function JobHistory({onNotify}: JobHistoryProps) {
   const [cbWm, setCbWm] = useState('');
   const [cbFormat, setCbFormat] = useState<'json' | 'xml'>('json');
   const [cbClientIp, setCbClientIp] = useState('request_ip');
-  const [cbLimit, setCbLimit] = useState('100');
+  const [cbLimit, setCbLimit] = useState('500');
   const [cbGender, setCbGender] = useState('');
   const [cbRegion, setCbRegion] = useState('');
   const [cbTag, setCbTag] = useState('');
@@ -165,7 +229,7 @@ export function JobHistory({onNotify}: JobHistoryProps) {
   const [bcTags, setBcTags] = useState('');
   const [bcUsername, setBcUsername] = useState('');
   const [bcApiFormat, setBcApiFormat] = useState<BongacamsApiFormat>('json');
-  const [bcApiLimit, setBcApiLimit] = useState('100');
+  const [bcApiLimit, setBcApiLimit] = useState('0');
   const [bcVideoFormat, setBcVideoFormat] = useState<BongacamsVideoFormat>('csv');
   const [bcVideoAmount, setBcVideoAmount] = useState('1000');
   const [bcVideoCategory, setBcVideoCategory] = useState('all_female');
@@ -192,7 +256,7 @@ export function JobHistory({onNotify}: JobHistoryProps) {
 
   // API search fields
   const [schedQuery, setSchedQuery] = useState('all');
-  const [schedApiMaxPages, setSchedApiMaxPages] = useState('2');
+  const [schedApiMaxPages, setSchedApiMaxPages] = useState('');
   const [schedApiOrder, setSchedApiOrder] = useState('latest');
 
   // Live cam, Delta Sync & Pipeline DAG options
@@ -206,11 +270,32 @@ export function JobHistory({onNotify}: JobHistoryProps) {
   const [dagTaxonomyStep, setDagTaxonomyStep] = useState<'' | 'taxonomy_pl' | 'taxonomy_en'>('');
   const [dagSelfHeal, setDagSelfHeal] = useState(false);
 
+  const [editingScheduleId, setEditingScheduleId] = useState<number | null>(null);
   const [creatingSched, setCreatingSched] = useState(false);
   const [runningSchedId, setRunningSchedId] = useState<number | null>(null);
+  const [confirmClearLogs, setConfirmClearLogs] = useState(false);
+  const [clearingLogs, setClearingLogs] = useState(false);
+  const [deletingLogId, setDeletingLogId] = useState<string | null>(null);
+  const [jobIdSearch, setJobIdSearch] = useState('');
+  const [archiveLookupJob, setArchiveLookupJob] = useState<JobState | null>(null);
+  const [lookingUpJob, setLookingUpJob] = useState(false);
+  const [autoRefresh5s, setAutoRefresh5s] = useState<boolean>(() => readStoredJobHistoryAutoRefresh5s());
+  const [statsDaysWindow, setStatsDaysWindow] = useState<7 | 14 | 30>(14);
+  const schedFormRef = useRef<HTMLFormElement | null>(null);
+  const inFlightRef = useRef(false);
+
+  const handleToggleAutoRefresh5s = useCallback(() => {
+    setAutoRefresh5s((prev) => {
+      const next = !prev;
+      writeStoredJobHistoryAutoRefresh5s(next);
+      return next;
+    });
+  }, []);
 
   const loadData = useCallback(
     async (silent = false) => {
+      if (silent && inFlightRef.current) return;
+      inFlightRef.current = true;
       if (!silent) setLoading(true);
       try {
         const [queueRes, filesRes, schedRes, tplRes, listsRes] = await Promise.all([
@@ -230,6 +315,7 @@ export function JobHistory({onNotify}: JobHistoryProps) {
       } catch (err) {
         if (!silent) onNotify((err as Error).message, 'err');
       } finally {
+        inFlightRef.current = false;
         if (!silent) setLoading(false);
       }
     },
@@ -244,10 +330,21 @@ export function JobHistory({onNotify}: JobHistoryProps) {
   useEffect(() => {
     if (activeQueue.length === 0) return;
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void loadData(true);
-    }, 1500);
+    }, 2000);
     return () => window.clearInterval(timer);
   }, [activeQueue.length, loadData]);
+
+  // User-controlled 5-second auto-refresh toggle
+  useEffect(() => {
+    if (!autoRefresh5s) return;
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void loadData(true);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [autoRefresh5s, loadData]);
 
   async function handleTogglePause() {
     try {
@@ -299,6 +396,19 @@ export function JobHistory({onNotify}: JobHistoryProps) {
     try {
       const job = await apiFetch<JobState>(`/api/queue/${encodeURIComponent(jobId)}/retry`, {method: 'POST'});
       onNotify(`Ponowiono zadanie jako #${job.job_id}.`, 'ok');
+      await loadData(true);
+    } catch (err) {
+      onNotify((err as Error).message, 'err');
+    }
+  }
+
+  async function handleResumeTask(jobId: string, resumePage?: number) {
+    try {
+      const job = await apiFetch<JobState>(`/api/queue/${encodeURIComponent(jobId)}/resume`, {method: 'POST'});
+      onNotify(
+        `Wznowiono import od ${resumePage ? `strony ${resumePage}` : 'miejsca przerwania'} jako #${job.job_id} bez skanowania od zera.`,
+        'ok',
+      );
       await loadData(true);
     } catch (err) {
       onNotify((err as Error).message, 'err');
@@ -360,7 +470,7 @@ export function JobHistory({onNotify}: JobHistoryProps) {
         id_prefix_mode: schedIdPrefixMode,
         dedup_mode: schedDedupMode,
         removal_action: schedRemovalAction,
-        max_pages: kvsAction === 'videos' ? Number(kvsMaxPages || 1) : 1,
+        max_pages: kvsAction === 'videos' ? (kvsMaxPages.trim() ? Number(kvsMaxPages.trim()) : null) : 1,
         max_records: maxRecordsVal,
         template_id: templateIdVal,
         ...commonPipelineExtra,
@@ -462,33 +572,166 @@ export function JobHistory({onNotify}: JobHistoryProps) {
 
     return {
       query: schedQuery.trim() || 'all',
-      per_page: 50,
-      max_pages: Number(schedApiMaxPages || 2),
+      per_page: 100,
+      max_pages: schedApiMaxPages.trim() ? Number(schedApiMaxPages.trim()) : null,
       order: schedApiOrder,
       ...commonPipelineExtra,
     };
+  }
+
+  function handleStartEditSchedule(s: SyncScheduleItem) {
+    const cfg = (s.config && typeof s.config === 'object' ? s.config : {}) as Record<string, unknown>;
+    setEditingScheduleId(s.id);
+    setSchedType(s.job_type);
+    setSchedName(s.name || '');
+    setNameTouched(true);
+    setSchedInterval(String(s.interval_hours || 24));
+    setSchedMaxRecords(cfg.max_records ? String(cfg.max_records) : '');
+    setSchedTemplateId(cfg.template_id ? String(cfg.template_id) : '');
+    setSchedRemovalAction(cfg.removal_action === 'delete' ? 'delete' : 'mark_removed');
+    setSchedDedupMode(cfg.dedup_mode === 'skip' ? 'skip' : 'upsert');
+    setSchedIdPrefixMode(cfg.id_prefix_mode === 'raw' ? 'raw' : 'domain');
+    setSchedSyncOffline(Boolean(cfg.sync_offline));
+    setSchedDeltaSync(Boolean(cfg.delta_sync));
+
+    const steps = Array.isArray(cfg.pipeline_steps) ? (cfg.pipeline_steps as string[]) : [];
+    setDagTaxonomyStep(
+      steps.includes('taxonomy_en') ? 'taxonomy_en' : steps.includes('taxonomy_pl') ? 'taxonomy_pl' : '',
+    );
+    setDagSelfHeal(steps.includes('health_check_self_heal'));
+
+    const post = (cfg.post_import_enrich && typeof cfg.post_import_enrich === 'object'
+      ? cfg.post_import_enrich
+      : null) as Record<string, unknown> | null;
+    setPostEnrichEnabled(Boolean(post?.enabled));
+    setPostEnrichListId(post?.saved_list_id ? String(post.saved_list_id) : '');
+    setPostEnrichTargetCol(typeof post?.target_column === 'string' ? post.target_column : 'categories');
+    setPostEnrichFillMode(post?.fill_mode === 'append' ? 'append' : 'only_empty');
+
+    if (s.job_type === 'feed_kvs') {
+      setKvsSiteDomain(String(cfg.site_domain || 'txxx.com'));
+      setKvsAction(cfg.kvs_action === 'get_deleted' ? 'get_deleted' : 'videos');
+      setKvsDays(cfg.days === '' ? 'all' : String(cfg.days || '1'));
+      setKvsOnlyHd(Boolean(cfg.only_hd));
+      setKvsCategories(String(cfg.categories || ''));
+      setKvsMaxPages(cfg.max_pages ? String(cfg.max_pages) : '');
+    } else if (s.job_type === 'feed_xvideos') {
+      setXvideosPresetId(String(cfg.preset_id || XVIDEOS_FEED_PRESETS[0]?.id || 'xvideos-week-gz'));
+    } else if (s.job_type === 'feed_pornhub') {
+      setPornhubPresetId(String(cfg.preset_id || 'pornhub-deleted-csv'));
+    } else if (s.job_type === 'feed_chaturbate') {
+      setCbVersion(cfg.version === 'v1' ? 'v1' : 'v2');
+      setCbWm(String(cfg.wm || ''));
+      setCbFormat(cfg.format === 'xml' ? 'xml' : 'json');
+      setCbClientIp(String(cfg.client_ip || 'request_ip'));
+      setCbLimit(cfg.limit ? String(cfg.limit) : '500');
+      setCbGender(String(cfg.gender || ''));
+      setCbRegion(String(cfg.region || ''));
+      setCbTag(String(cfg.tag || ''));
+      setCbHd(Boolean(cfg.hd));
+    } else if (s.job_type === 'feed_bongacams') {
+      setBcMode(cfg.mode === 'video_export' ? 'video_export' : cfg.mode === 'api' ? 'api' : 'api_v2');
+      setBcCampaignId(String(cfg.campaign_id || BONGACAMS_DEFAULT_CAMPAIGN));
+      setBcClientIp(String(cfg.client_ip || BONGACAMS_DEFAULT_CLIENT_IP));
+      setBcSection(String(cfg.section || 'all'));
+      setBcRegion(String(cfg.region || ''));
+      setBcSort(String(cfg.sort || 'rank'));
+      setBcCategories(String(cfg.categories || ''));
+      setBcTags(String(cfg.tags || ''));
+      setBcUsername(String(cfg.username || ''));
+      setBcApiFormat(cfg.api_format === 'xml' || cfg.api_format === 'yaml' ? cfg.api_format : 'json');
+      setBcApiLimit(cfg.api_limit !== undefined && cfg.api_limit !== null ? String(cfg.api_limit) : '0');
+      setBcVideoFormat(cfg.video_format === 'xml' || cfg.video_format === 'rss' ? cfg.video_format : 'csv');
+      setBcVideoAmount(cfg.video_amount ? String(cfg.video_amount) : '1000');
+      setBcVideoSize(String(cfg.video_size || 'original'));
+      setBcVideoCategory(String(cfg.video_category || 'all_female'));
+      setBcOneLine(cfg.one_line !== false);
+      setSchedBcNormalizeLang(
+        cfg.normalize_bongacams_lang === 'en'
+          ? 'en'
+          : cfg.normalize_bongacams_lang === 'none'
+            ? 'none'
+            : 'pl',
+      );
+    } else if (s.job_type === 'feed_custom_url') {
+      setCustomFeedUrl(String(cfg.url || ''));
+      setCustomFeedFormat((String(cfg.feed_type || 'auto') as typeof customFeedFormat) || 'auto');
+    } else if (s.job_type === 'feed_removals') {
+      setRemovalsCustomUrl(String(cfg.url || ''));
+    } else if (s.job_type === 'api_search') {
+      setSchedQuery(String(cfg.query || 'all'));
+      setSchedApiOrder(String(cfg.order || 'latest'));
+      setSchedApiMaxPages(cfg.max_pages ? String(cfg.max_pages) : '');
+    }
+
+    schedFormRef.current?.scrollIntoView({behavior: 'smooth', block: 'center'});
+  }
+
+  function handleCancelEditSchedule() {
+    setEditingScheduleId(null);
+    setNameTouched(false);
   }
 
   async function handleCreateSchedule(e: FormEvent) {
     e.preventDefault();
     setCreatingSched(true);
     try {
-      await apiFetch('/api/schedules', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: schedName.trim(),
-          job_type: schedType,
-          interval_hours: Number(schedInterval || 24),
-          config: buildScheduleConfig(),
-        }),
-      });
-      onNotify('Dodano harmonogram cyklicznej synchronizacji.', 'ok');
+      const payload = {
+        name: schedName.trim(),
+        job_type: schedType,
+        interval_hours: Number(schedInterval || 24),
+        config: buildScheduleConfig(),
+      };
+      if (editingScheduleId !== null) {
+        await apiFetch(`/api/schedules/${editingScheduleId}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        onNotify('Zaktualizowano harmonogram synchronizacji.', 'ok');
+        setEditingScheduleId(null);
+      } else {
+        await apiFetch('/api/schedules', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        onNotify('Dodano harmonogram cyklicznej synchronizacji.', 'ok');
+      }
       setNameTouched(false);
       await loadData(true);
     } catch (err) {
       onNotify((err as Error).message, 'err');
     } finally {
       setCreatingSched(false);
+    }
+  }
+
+  async function handleClearLogs(scope: 'finished' | 'failed' = 'finished') {
+    setClearingLogs(true);
+    try {
+      const res = await apiFetch<{ok: boolean; deleted_count: number}>(
+        `/api/import/logs?scope=${encodeURIComponent(scope)}`,
+        {method: 'DELETE'},
+      );
+      setConfirmClearLogs(false);
+      onNotify(`Wyczyszczono ${res.deleted_count} wpisów z dziennika zadań.`, 'ok');
+      await loadData(true);
+    } catch (err) {
+      onNotify((err as Error).message, 'err');
+    } finally {
+      setClearingLogs(false);
+    }
+  }
+
+  async function handleDeleteSingleLog(jobId: string) {
+    setDeletingLogId(jobId);
+    try {
+      await apiFetch(`/api/import/logs/${encodeURIComponent(jobId)}`, {method: 'DELETE'});
+      onNotify(`Usunięto log zadania #${jobId.slice(0, 8)}.`, 'info');
+      await loadData(true);
+    } catch (err) {
+      onNotify((err as Error).message, 'err');
+    } finally {
+      setDeletingLogId(null);
     }
   }
 
@@ -545,8 +788,82 @@ export function JobHistory({onNotify}: JobHistoryProps) {
     }
   }
 
-  const runningTask = activeQueue.find((j) => j.status === 'running') || null;
-  const queuedTasks = activeQueue.filter((j) => j.status === 'queued');
+  const normalizedJobIdQuery = jobIdSearch.trim().replace(/^#/, '').toLowerCase();
+  const filteredActiveQueue = normalizedJobIdQuery
+    ? activeQueue.filter((j) => j.job_id.toLowerCase().includes(normalizedJobIdQuery))
+    : activeQueue;
+  const filteredLogs = normalizedJobIdQuery
+    ? logs.filter((l) => l.job_id.toLowerCase().includes(normalizedJobIdQuery))
+    : logs;
+
+  const runningTask = filteredActiveQueue.find((j) => j.status === 'running') || null;
+  const runningTaskProgress = runningTask ? calculateJobProgressPct(runningTask) : null;
+  const queuedTasks = filteredActiveQueue.filter((j) => j.status === 'queued');
+
+  const queueStats = useMemo(
+    () => buildQueueStatsAndTimeline(logs, activeQueue, statsDaysWindow),
+    [logs, activeQueue, statsDaysWindow],
+  );
+
+  const jobLogsColumns = useMemo<SmartColumnDef<ImportLogRow>[]>(
+    () => [
+      {key: 'job_id', label: 'Zadanie', defaultWidth: 120},
+      {
+        key: 'endpoint',
+        label: 'Feed / Endpoint',
+        defaultWidth: 230,
+        sortValue: (row) => row.feed_label || deriveFeedLabel(row.endpoint, row.params_json) || formatEndpointLabel(row.endpoint),
+      },
+      {key: 'mode', label: 'Tryb / Parametry', defaultWidth: 130},
+      {key: 'status', label: 'Status', defaultWidth: 120},
+      {key: 'fetched_count', label: 'Pobrane', defaultWidth: 95, align: 'right'},
+      {key: 'inserted_count', label: 'Dodane', defaultWidth: 95, align: 'right'},
+      {key: 'updated_count', label: 'Zaktualizowane', defaultWidth: 115, align: 'right'},
+      {key: 'skipped_count', label: 'Pominięte', defaultWidth: 95, align: 'right'},
+      {key: 'started_at', label: 'Rozpoczęto', defaultWidth: 165},
+      {
+        key: 'output_file',
+        label: 'Wynik / Plik',
+        defaultWidth: 180,
+        sortValue: (row) => row.output_file || row.error_message || '',
+      },
+      {key: 'actions', label: 'Akcje', defaultWidth: 165, align: 'right', sortable: false},
+    ],
+    [],
+  );
+
+  const jobLogsTable = useSmartTable({
+    tableId: 'job_history_logs',
+    columns: jobLogsColumns,
+    rows: filteredLogs,
+  });
+
+  async function handleExactJobLookup(e?: FormEvent) {
+    e?.preventDefault();
+    const rawId = jobIdSearch.trim().replace(/^#/, '');
+    if (!rawId) {
+      setArchiveLookupJob(null);
+      return;
+    }
+    const alreadyLocal =
+      activeQueue.some((j) => j.job_id.toLowerCase() === rawId.toLowerCase()) ||
+      logs.some((l) => l.job_id.toLowerCase() === rawId.toLowerCase());
+    if (alreadyLocal) {
+      setArchiveLookupJob(null);
+      return;
+    }
+    setLookingUpJob(true);
+    try {
+      const job = await apiFetch<JobState>(`/api/jobs/${encodeURIComponent(rawId)}`);
+      setArchiveLookupJob(job);
+      onNotify(`Znaleziono starsze zadanie #${job.job_id} w archiwum.`, 'ok');
+    } catch {
+      setArchiveLookupJob(null);
+      onNotify(`Nie znaleziono zadania o dokładnie takim ID: #${rawId}.`, 'info');
+    } finally {
+      setLookingUpJob(false);
+    }
+  }
 
   return (
     <div className="space-y-8">
@@ -557,7 +874,20 @@ export function JobHistory({onNotify}: JobHistoryProps) {
             Kolejka importów API/feedów, masowego uzupełniania kolumn, skanowania OCR miniatur i paczek obrazów ZIP.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            aria-pressed={autoRefresh5s}
+            onClick={handleToggleAutoRefresh5s}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              autoRefresh5s
+                ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${autoRefresh5s ? 'text-emerald-700' : 'text-slate-500'}`} />
+            Auto-odświeżanie (5s): {autoRefresh5s ? 'Wł.' : 'Wył.'}
+          </button>
           <button
             type="button"
             onClick={() => void handleTogglePause()}
@@ -583,25 +913,227 @@ export function JobHistory({onNotify}: JobHistoryProps) {
 
       <ImportMonitor onNotify={onNotify} />
 
+      {/* Podsumowanie statystyczne zadań + wykres czasowy ukończonych i błędnych zadań */}
+      <section
+        aria-label="Podsumowanie statystyczne zadań"
+        className="rounded-lg border border-slate-200 bg-white p-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3.5">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">
+              Podsumowanie statystyczne kolejki zadań
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Skuteczność wykonywania zadań oraz rozkład czasowy zadań ukończonych i błędnych
+            </p>
+          </div>
+          <div
+            role="group"
+            aria-label="Zakres dni wykresu zadań"
+            className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 text-xs"
+          >
+            {([7, 14, 30] as const).map((d) => (
+              <button
+                key={d}
+                type="button"
+                onClick={() => setStatsDaysWindow(d)}
+                className={`rounded-md px-2.5 py-1 font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  statsDaysWindow === d
+                    ? 'bg-white text-blue-700 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {d} dni
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <dl className="grid grid-cols-2 divide-y divide-slate-100 border-b border-slate-100 py-3.5 text-xs sm:grid-cols-3 lg:grid-cols-5 lg:divide-x lg:divide-y-0 tabular-nums">
+          <div className="pb-2 lg:pr-4 lg:pb-0">
+            <dt className="text-slate-500">Wszystkie zadania</dt>
+            <dd className="mt-1 font-mono text-lg font-semibold text-slate-900">
+              {queueStats.totalTasks.toLocaleString('pl-PL')}
+            </dd>
+          </div>
+          <div className="pb-2 pl-3 lg:px-4 lg:pb-0">
+            <dt className="text-slate-500">Ukończone</dt>
+            <dd className="mt-1 font-mono text-lg font-semibold text-emerald-700">
+              {queueStats.completedCount.toLocaleString('pl-PL')}
+            </dd>
+          </div>
+          <div className="pt-2 sm:pt-0 sm:pl-3 lg:px-4">
+            <dt className="text-slate-500">Błędne</dt>
+            <dd
+              className={`mt-1 font-mono text-lg font-semibold ${
+                queueStats.failedCount > 0 ? 'text-rose-700' : 'text-slate-900'
+              }`}
+            >
+              {queueStats.failedCount.toLocaleString('pl-PL')}
+            </dd>
+          </div>
+          <div className="pt-2 pl-3 lg:px-4 lg:pt-0">
+            <dt className="text-slate-500">Skuteczność</dt>
+            <dd className="mt-1 font-mono text-lg font-semibold text-blue-700">
+              {queueStats.successRatePct}%
+            </dd>
+          </div>
+          <div className="col-span-2 pt-2 sm:col-span-1 lg:pl-4 lg:pt-0">
+            <dt className="text-slate-500">Przetworzone wideo (dodane + akt.)</dt>
+            <dd className="mt-1 font-mono text-lg font-semibold text-slate-900">
+              {(queueStats.totalInserted + queueStats.totalUpdated).toLocaleString('pl-PL')}
+            </dd>
+          </div>
+        </dl>
+
+        <div className="mt-4 h-56 w-full">
+          {!queueStats.hasTimelineActivity ? (
+            <div className="flex h-full items-center justify-center rounded-lg bg-slate-50 text-xs text-slate-500">
+              Brak zakończonych lub błędnych zadań w ostatnich {statsDaysWindow} dniach.
+            </div>
+          ) : (
+            <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={180}>
+              <BarChart
+                data={queueStats.series}
+                margin={{top: 8, right: 16, left: -12, bottom: 4}}
+              >
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+                <XAxis
+                  dataKey="shortDate"
+                  stroke="#64748b"
+                  fontSize={11}
+                  tickLine={false}
+                  minTickGap={14}
+                />
+                <YAxis
+                  stroke="#64748b"
+                  fontSize={11}
+                  tickLine={false}
+                  allowDecimals={false}
+                />
+                <Tooltip content={<QueueTimelineTooltip />} />
+                <Legend wrapperStyle={{fontSize: '12px', paddingTop: '6px'}} />
+                <Bar
+                  dataKey="completed"
+                  name="Ukończone zadania"
+                  fill="#16a34a"
+                  radius={[4, 4, 0, 0]}
+                  maxBarSize={26}
+                  isAnimationActive={false}
+                />
+                <Bar
+                  dataKey="failed"
+                  name="Błędne zadania"
+                  fill="#dc2626"
+                  radius={[4, 4, 0, 0]}
+                  maxBarSize={26}
+                  isAnimationActive={false}
+                />
+              </BarChart>
+            </ResponsiveContainer>
+          )}
+        </div>
+      </section>
+
+      {/* Wyszukiwarka po ID zadania (dla kolejki i dziennika zadań) */}
+      <form
+        onSubmit={(e) => void handleExactJobLookup(e)}
+        className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-4 py-3"
+      >
+        <div className="relative flex-1 min-w-[240px]">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+          <input
+            type="text"
+            value={jobIdSearch}
+            onChange={(e) => {
+              setJobIdSearch(e.target.value);
+              if (!e.target.value.trim()) setArchiveLookupJob(null);
+            }}
+            placeholder="Szukaj po ID zadania (np. a1b2c3d4 lub pełny identyfikator)..."
+            aria-label="Szukaj po ID zadania"
+            className="w-full rounded-md border border-slate-300 bg-slate-50/60 py-1.5 pl-8 pr-8 font-mono text-xs text-slate-900 placeholder:font-sans focus:border-blue-600 focus:bg-white focus:outline-none"
+          />
+          {jobIdSearch && (
+            <button
+              type="button"
+              onClick={() => {
+                setJobIdSearch('');
+                setArchiveLookupJob(null);
+              }}
+              aria-label="Wyczyść wyszukiwanie ID zadania"
+              className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:bg-slate-200 hover:text-slate-700 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {normalizedJobIdQuery && (
+            <span className="font-mono text-[11px] text-slate-600 tabular-nums">
+              Kolejka: {filteredActiveQueue.length}/{activeQueue.length} · Dziennik: {filteredLogs.length}/{logs.length}
+            </span>
+          )}
+          <button
+            type="submit"
+            disabled={!normalizedJobIdQuery || lookingUpJob}
+            className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+          >
+            <Search className="h-3 w-3" />
+            {lookingUpJob ? 'Szukanie...' : 'Szukaj dokładnego ID'}
+          </button>
+        </div>
+      </form>
+
+      {archiveLookupJob && (
+        <div className="rounded-lg border border-blue-200 bg-blue-50/50 px-5 py-3.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="font-semibold text-blue-900">Znaleziono w archiwum:</span>
+              <span className="font-mono font-semibold text-slate-900">#{archiveLookupJob.job_id}</span>
+              <StatusLabel status={archiveLookupJob.status} />
+              <span className="font-medium text-slate-800">{formatEndpointLabel(archiveLookupJob.endpoint)}</span>
+              <span className="text-slate-600">
+                Pobrano: {archiveLookupJob.fetched_count} · Dodano: {archiveLookupJob.inserted_count}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setArchiveLookupJob(null)}
+              className="rounded border border-blue-200 bg-white px-2 py-0.5 text-[11px] text-blue-800 hover:bg-blue-100 cursor-pointer"
+            >
+              Zamknij
+            </button>
+          </div>
+          {archiveLookupJob.error_message && (
+            <p className="mt-1.5 text-rose-700">{formatUiErrorMessage(archiveLookupJob.error_message)}</p>
+          )}
+        </div>
+      )}
+
       {/* Aktywna kolejka zadań */}
       <section className="rounded-lg border border-slate-200 bg-white">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-4">
           <h2 className="text-sm font-semibold text-slate-900 tabular-nums">
-            Aktywna kolejka ({activeQueue.length}) {paused ? '· WSTRZYMANA' : ''}
+            Aktywna kolejka ({filteredActiveQueue.length}
+            {normalizedJobIdQuery && filteredActiveQueue.length !== activeQueue.length
+              ? ` z ${activeQueue.length}`
+              : ''}) {paused ? '· WSTRZYMANA' : ''}
           </h2>
           {activeQueue.length > 0 && (
             <span className="text-xs text-slate-500">Odświeżanie na żywo co 1,5 s</span>
           )}
         </div>
 
-        {activeQueue.length === 0 ? (
+        {filteredActiveQueue.length === 0 ? (
           <div className="p-8 text-center text-xs text-slate-500">
-            Kolejka jest obecnie pusta. Dodaj import lub akcję masową, aby śledzić jej postęp tutaj.
+            {normalizedJobIdQuery && activeQueue.length > 0
+              ? `Brak aktywnych zadań pasujących do ID „${jobIdSearch.trim()}”.`
+              : 'Kolejka jest obecnie pusta. Dodaj import lub akcję masową, aby śledzić jej postęp tutaj.'}
           </div>
         ) : (
           <div className="divide-y divide-slate-200">
             {runningTask && (
-              <div className="space-y-3 bg-slate-50/70 px-5 py-4">
+              <div className="space-y-3.5 bg-slate-50/70 px-5 py-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex flex-wrap items-center gap-3 text-xs">
                     <StatusLabel status="running" />
@@ -618,6 +1150,39 @@ export function JobHistory({onNotify}: JobHistoryProps) {
                     Zatrzymaj
                   </button>
                 </div>
+
+                {runningTaskProgress && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
+                      <span className="font-medium text-slate-700">
+                        Postęp aktywnego zadania
+                        {runningTask.total_pages_reported
+                          ? ` · strona ${runningTask.pages_processed} z ${runningTask.total_pages_reported}`
+                          : runningTask.max_records
+                            ? ` · rekord ${runningTask.fetched_count.toLocaleString('pl-PL')} z ${runningTask.max_records.toLocaleString('pl-PL')}`
+                            : runningTaskProgress.estimated
+                              ? ' · przetwarzanie strumieniowe'
+                              : ''}
+                      </span>
+                      <span className="font-mono font-semibold text-blue-700">
+                        {runningTaskProgress.label}
+                      </span>
+                    </div>
+                    <div
+                      role="progressbar"
+                      aria-label="Postęp aktywnego zadania"
+                      aria-valuenow={runningTaskProgress.percent}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      className="h-2.5 w-full overflow-hidden rounded-full bg-slate-200"
+                    >
+                      <div
+                        className="h-full rounded-full bg-blue-600 transition-all duration-300"
+                        style={{width: `${Math.max(4, Math.min(100, runningTaskProgress.percent))}%`}}
+                      />
+                    </div>
+                  </div>
+                )}
 
                 <div className="grid grid-cols-2 gap-4 text-xs tabular-nums sm:grid-cols-5">
                   <div>
@@ -713,8 +1278,50 @@ export function JobHistory({onNotify}: JobHistoryProps) {
 
       {/* Dziennik zadań */}
       <section className="rounded-lg border border-slate-200 bg-white">
-        <div className="border-b border-slate-200 px-5 py-4">
-          <h2 className="text-sm font-semibold text-slate-900">Dziennik zadań (ostatnie 100)</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-4">
+          <h2 className="text-sm font-semibold text-slate-900 tabular-nums">
+            Dziennik zadań ({normalizedJobIdQuery ? `${filteredLogs.length} z ${logs.length}` : 'ostatnie 100'})
+          </h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <SmartTableColumnsButton table={jobLogsTable} compact />
+            {(() => {
+              const finishedCount = logs.filter((l) => l.status !== 'running' && l.status !== 'queued').length;
+              if (confirmClearLogs) {
+                return (
+                  <div className="inline-flex items-center gap-1.5 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs">
+                    <span className="font-medium text-rose-800">Usunąć {finishedCount} zakończonych wpisów?</span>
+                    <button
+                      type="button"
+                      disabled={clearingLogs}
+                      onClick={() => void handleClearLogs('finished')}
+                      className="rounded bg-rose-600 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-rose-700 disabled:opacity-50 cursor-pointer"
+                    >
+                      {clearingLogs ? 'Czyszczenie...' : 'Potwierdź'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={clearingLogs}
+                      onClick={() => setConfirmClearLogs(false)}
+                      className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    >
+                      Anuluj
+                    </button>
+                  </div>
+                );
+              }
+              return (
+                <button
+                  type="button"
+                  disabled={finishedCount === 0 || clearingLogs}
+                  onClick={() => setConfirmClearLogs(true)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-rose-200 bg-white px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-40 cursor-pointer"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Wyczyść logi ({finishedCount})
+                </button>
+              );
+            })()}
+          </div>
         </div>
         {loading && logs.length === 0 ? (
           <div className="p-8 text-center text-sm text-slate-500">Ładowanie historii zadań...</div>
@@ -725,89 +1332,159 @@ export function JobHistory({onNotify}: JobHistoryProps) {
               Uruchom pierwszy import lub akcję masową, aby zobaczyć tutaj postęp i statystyki.
             </p>
           </div>
+        ) : filteredLogs.length === 0 ? (
+          <div className="p-8 text-center">
+            <p className="text-sm font-medium text-slate-900">Brak wyników dla ID „{jobIdSearch.trim()}”</p>
+            <p className="mt-1 text-xs text-slate-500">
+              Użyj przycisku „Szukaj dokładnego ID”, aby sprawdzić starsze wpisy spoza ostatnich 100 zadań, lub wyczyść filtr.
+            </p>
+          </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                  <th className="px-4 py-2.5 font-medium">Zadanie</th>
-                  <th className="px-4 py-2.5 font-medium">Typ / Endpoint</th>
-                  <th className="px-4 py-2.5 font-medium">Tryb / Parametry</th>
-                  <th className="px-4 py-2.5 font-medium">Status</th>
-                  <th className="px-4 py-2.5 text-right font-medium">Pobrane</th>
-                  <th className="px-4 py-2.5 text-right font-medium">Dodane</th>
-                  <th className="px-4 py-2.5 text-right font-medium">Zaktualizowane</th>
-                  <th className="px-4 py-2.5 text-right font-medium">Pominięte</th>
-                  <th className="px-4 py-2.5 font-medium">Rozpoczęto</th>
-                  <th className="px-4 py-2.5 font-medium">Wynik / Plik</th>
-                  <th className="px-4 py-2.5 text-right font-medium">Akcje</th>
+                  <SmartTableTh table={jobLogsTable} colKey="job_id" className="px-4" />
+                  <SmartTableTh table={jobLogsTable} colKey="endpoint" className="px-4" />
+                  <SmartTableTh table={jobLogsTable} colKey="mode" className="px-4" />
+                  <SmartTableTh table={jobLogsTable} colKey="status" className="px-4" />
+                  <SmartTableTh table={jobLogsTable} colKey="fetched_count" className="px-4" />
+                  <SmartTableTh table={jobLogsTable} colKey="inserted_count" className="px-4" />
+                  <SmartTableTh table={jobLogsTable} colKey="updated_count" className="px-4" />
+                  <SmartTableTh table={jobLogsTable} colKey="skipped_count" className="px-4" />
+                  <SmartTableTh table={jobLogsTable} colKey="started_at" className="px-4" />
+                  <SmartTableTh table={jobLogsTable} colKey="output_file" className="px-4" />
+                  <SmartTableTh table={jobLogsTable} colKey="actions" className="px-4" />
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
-                {logs.map((log) => (
-                  <tr key={log.job_id} className="hover:bg-slate-50/70">
-                    <td className="px-4 py-2.5 font-mono text-slate-700 tabular-nums">{log.job_id}</td>
-                    <td className="px-4 py-2.5 font-medium text-slate-900">{formatEndpointLabel(log.endpoint)}</td>
-                    <td className="px-4 py-2.5 text-slate-600">{log.mode}</td>
-                    <td className="px-4 py-2.5">
-                      <StatusLabel status={log.status} />
-                    </td>
-                    <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-900">{log.fetched_count}</td>
-                    <td className="px-4 py-2.5 text-right font-mono tabular-nums text-emerald-700">{log.inserted_count}</td>
-                    <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-700">{log.updated_count}</td>
-                    <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-500">{log.skipped_count}</td>
-                    <td className="px-4 py-2.5 font-mono tabular-nums text-slate-500 whitespace-nowrap">{log.started_at}</td>
-                    <td className="px-4 py-2.5">
-                      {log.output_file ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void authorizedDownload(
-                              `/api/exports/download/${encodeURIComponent(log.output_file!)}`,
-                              log.output_file!,
-                            ).catch((err: Error) => onNotify(err.message, 'err'))
-                          }
-                          className="inline-flex items-center gap-1 font-medium text-slate-900 underline decoration-slate-300 underline-offset-2 hover:decoration-slate-900 cursor-pointer"
-                        >
-                          <Download className="h-3 w-3" />
-                          Pobierz
-                        </button>
-                      ) : log.error_message ? (
-                        <span className="text-red-600" title={log.error_message}>
-                          {log.error_message.slice(0, 60)}
-                        </span>
-                      ) : (
-                        <span className="text-slate-400">—</span>
+                {jobLogsTable.sortedRows.map((log) => {
+                  const feedTitle =
+                    log.feed_label ||
+                    deriveFeedLabel(log.endpoint, log.params_json) ||
+                    formatEndpointLabel(log.endpoint);
+                  return (
+                    <tr key={log.job_id} className="hover:bg-slate-50/70">
+                      {jobLogsTable.isColumnVisible('job_id') && (
+                        <td className="px-4 py-2.5 font-mono text-slate-700 tabular-nums">{log.job_id}</td>
                       )}
-                    </td>
-                    <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1.5">
-                        {log.has_undo && (
-                          <button
-                            type="button"
-                            onClick={() => void handleUndoBulk(log.job_id)}
-                            title="Przywróć wartości sprzed tej operacji masowej"
-                            className="inline-flex items-center gap-1 rounded border border-amber-300 bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-100 cursor-pointer"
-                          >
-                            <Undo2 className="h-3 w-3" />
-                            Cofnij
-                          </button>
-                        )}
-                        {log.can_retry && log.status !== 'running' && log.status !== 'queued' && (
-                          <button
-                            type="button"
-                            onClick={() => void handleRetryTask(log.job_id)}
-                            title="Uruchom ponownie z tymi samymi parametrami"
-                            className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-                          >
-                            <RotateCcw className="h-3 w-3" />
-                            Ponów
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                      {jobLogsTable.isColumnVisible('endpoint') && (
+                        <td className="px-4 py-2.5 font-medium text-slate-900" title={log.endpoint}>
+                          {feedTitle}
+                        </td>
+                      )}
+                      {jobLogsTable.isColumnVisible('mode') && (
+                        <td className="px-4 py-2.5 text-slate-600">{log.mode}</td>
+                      )}
+                      {jobLogsTable.isColumnVisible('status') && (
+                        <td className="px-4 py-2.5">
+                          <StatusLabel status={log.status} />
+                        </td>
+                      )}
+                      {jobLogsTable.isColumnVisible('fetched_count') && (
+                        <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-900">
+                          {log.fetched_count}
+                        </td>
+                      )}
+                      {jobLogsTable.isColumnVisible('inserted_count') && (
+                        <td className="px-4 py-2.5 text-right font-mono tabular-nums text-emerald-700">
+                          {log.inserted_count}
+                        </td>
+                      )}
+                      {jobLogsTable.isColumnVisible('updated_count') && (
+                        <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-700">
+                          {log.updated_count}
+                        </td>
+                      )}
+                      {jobLogsTable.isColumnVisible('skipped_count') && (
+                        <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-500">
+                          {log.skipped_count}
+                        </td>
+                      )}
+                      {jobLogsTable.isColumnVisible('started_at') && (
+                        <td className="px-4 py-2.5 font-mono tabular-nums text-slate-500 whitespace-nowrap">
+                          {log.started_at}
+                        </td>
+                      )}
+                      {jobLogsTable.isColumnVisible('output_file') && (
+                        <td className="px-4 py-2.5">
+                          {log.output_file ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void authorizedDownload(
+                                  `/api/exports/download/${encodeURIComponent(log.output_file!)}`,
+                                  log.output_file!,
+                                ).catch((err: Error) => onNotify(err.message, 'err'))
+                              }
+                              className="inline-flex items-center gap-1 font-medium text-slate-900 underline decoration-slate-300 underline-offset-2 hover:decoration-slate-900 cursor-pointer"
+                            >
+                              <Download className="h-3 w-3" />
+                              Pobierz
+                            </button>
+                          ) : log.error_message ? (
+                            <span className="text-red-600" title={formatUiErrorMessage(log.error_message)}>
+                              {formatUiErrorMessage(log.error_message).slice(0, 70)}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </td>
+                      )}
+                      {jobLogsTable.isColumnVisible('actions') && (
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            {log.has_undo && (
+                              <button
+                                type="button"
+                                onClick={() => void handleUndoBulk(log.job_id)}
+                                title="Przywróć wartości sprzed tej operacji masowej"
+                                className="inline-flex items-center gap-1 rounded border border-amber-300 bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-100 cursor-pointer"
+                              >
+                                <Undo2 className="h-3 w-3" />
+                                Cofnij
+                              </button>
+                            )}
+                            {log.can_resume && log.status !== 'running' && log.status !== 'queued' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleResumeTask(log.job_id, log.resume_page)}
+                                title={`Wznów od punktu przerwania (strona ${log.resume_page || log.pages_processed + 1}) — bez ponownego skanowania od zera`}
+                                className="inline-flex items-center gap-1 rounded border border-emerald-300 bg-emerald-50 px-2 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 cursor-pointer"
+                              >
+                                <FastForward className="h-3 w-3 text-emerald-700" />
+                                Wznów (od s. {log.resume_page || log.pages_processed + 1})
+                              </button>
+                            )}
+                            {log.can_retry && log.status !== 'running' && log.status !== 'queued' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleRetryTask(log.job_id)}
+                                title="Uruchom ponownie od początku"
+                                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                Ponów
+                              </button>
+                            )}
+                            {log.status !== 'running' && log.status !== 'queued' && (
+                              <button
+                                type="button"
+                                disabled={deletingLogId === log.job_id}
+                                onClick={() => void handleDeleteSingleLog(log.job_id)}
+                                title="Usuń wpis z dziennika zadań"
+                                aria-label={`Usuń log ${log.job_id}`}
+                                className="rounded border border-rose-200 bg-white p-1 text-rose-600 hover:bg-rose-50 disabled:opacity-40 cursor-pointer"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -827,7 +1504,28 @@ export function JobHistory({onNotify}: JobHistoryProps) {
           </p>
         </div>
 
-        <form onSubmit={handleCreateSchedule} className="space-y-4 border-b border-slate-200 bg-slate-50/50 p-5 text-xs">
+        <form
+          ref={schedFormRef}
+          onSubmit={handleCreateSchedule}
+          className={`space-y-4 border-b border-slate-200 p-5 text-xs ${
+            editingScheduleId !== null ? 'bg-blue-50/40' : 'bg-slate-50/50'
+          }`}
+        >
+          {editingScheduleId !== null && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-900">
+              <span className="font-semibold">
+                Tryb edycji harmonogramu #{editingScheduleId}
+              </span>
+              <button
+                type="button"
+                onClick={handleCancelEditSchedule}
+                className="inline-flex items-center gap-1 rounded border border-blue-300 bg-white px-2.5 py-1 text-[11px] font-medium text-blue-800 hover:bg-blue-100 cursor-pointer"
+              >
+                <X className="h-3 w-3" />
+                Anuluj edycję
+              </button>
+            </div>
+          )}
           {/* Wiersz 1: Podstawowe dane */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 sm:items-end">
             <div className="sm:col-span-4">
@@ -964,9 +1662,10 @@ export function JobHistory({onNotify}: JobHistoryProps) {
                     <input
                       type="number"
                       min={1}
-                      max={50}
+                      max={10000}
                       value={kvsMaxPages}
                       onChange={(e) => setKvsMaxPages(e.target.value)}
+                      placeholder="auto"
                       className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 font-mono tabular-nums text-slate-900"
                     />
                   </div>
@@ -1727,13 +2426,14 @@ export function JobHistory({onNotify}: JobHistoryProps) {
                 </select>
               </div>
               <div className="sm:col-span-3">
-                <label className="block font-medium text-slate-700">Maks. stron (1–20)</label>
+                <label className="block font-medium text-slate-700">Maks. stron (puste = bez limitu)</label>
                 <input
                   type="number"
                   min={1}
-                  max={20}
+                  max={10000}
                   value={schedApiMaxPages}
                   onChange={(e) => setSchedApiMaxPages(e.target.value)}
+                  placeholder="bez limitu"
                   className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono tabular-nums text-slate-900"
                 />
               </div>
@@ -1842,25 +2542,39 @@ export function JobHistory({onNotify}: JobHistoryProps) {
                   className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-slate-900"
                 >
                   <option value="">Automatyczny (domyślny dla źródła)</option>
-                  {templates.map((tpl) => (
-                    <option key={tpl.id} value={String(tpl.id)}>
-                      {tpl.name}
-                    </option>
-                  ))}
+                  <GroupedTemplateOptions templates={templates} />
                 </select>
               </div>
             ) : (
               <div />
             )}
 
-            <button
-              type="submit"
-              disabled={creatingSched}
-              className="inline-flex items-center justify-center gap-1.5 rounded-md bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <CalendarClock className="h-3.5 w-3.5" />
-              {creatingSched ? 'Dodawanie...' : 'Dodaj harmonogram'}
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              {editingScheduleId !== null && (
+                <button
+                  type="button"
+                  onClick={handleCancelEditSchedule}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  Anuluj
+                </button>
+              )}
+              <button
+                type="submit"
+                disabled={creatingSched}
+                className="inline-flex items-center justify-center gap-1.5 rounded-md bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <CalendarClock className="h-3.5 w-3.5" />
+                {creatingSched
+                  ? editingScheduleId !== null
+                    ? 'Zapisywanie...'
+                    : 'Dodawanie...'
+                  : editingScheduleId !== null
+                    ? 'Zapisz zmiany'
+                    : 'Dodaj harmonogram'}
+              </button>
+            </div>
           </div>
         </form>
 
@@ -1874,8 +2588,14 @@ export function JobHistory({onNotify}: JobHistoryProps) {
               const typeMeta = getScheduleTypeMeta(s.job_type);
               const summary = formatScheduleSummary(s.job_type, s.config);
               const isRunningNow = runningSchedId === s.id;
+              const isBeingEdited = editingScheduleId === s.id;
               return (
-                <div key={s.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 text-xs">
+                <div
+                  key={s.id}
+                  className={`flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 text-xs ${
+                    isBeingEdited ? 'bg-blue-50/50' : ''
+                  }`}
+                >
                   <div className="min-w-0 space-y-0.5">
                     <p className="font-medium text-slate-900">
                       {s.name}{' '}
@@ -1890,6 +2610,19 @@ export function JobHistory({onNotify}: JobHistoryProps) {
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleStartEditSchedule(s)}
+                      title="Edytuj konfigurację harmonogramu"
+                      className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 font-medium cursor-pointer ${
+                        isBeingEdited
+                          ? 'border-blue-400 bg-blue-100 text-blue-800'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <Pencil className="h-3 w-3" />
+                      Edytuj
+                    </button>
                     <button
                       type="button"
                       disabled={isRunningNow}

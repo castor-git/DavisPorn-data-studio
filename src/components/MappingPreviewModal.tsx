@@ -6,6 +6,7 @@ import {
   Columns,
   FileSpreadsheet,
   ListFilter,
+  Minimize2,
   Play,
   Plus,
   RefreshCw,
@@ -24,6 +25,8 @@ import {
   findUnmappedSourceFields,
   formatSimulationCellValue,
 } from '../utils/mappingSimulation';
+import {type SmartColumnDef, useSmartTable} from '../utils/useSmartTable';
+import {SmartTableColumnsButton, SmartTableTh} from './common/SmartTableControls';
 
 export type MappingModalViewTab = 'source_fields' | 'row_mapping' | 'db_table' | 'columns_schema' | 'raw_json_inspector';
 
@@ -40,6 +43,7 @@ export interface MappingPreviewModalProps {
   defaultTemplateName?: string;
   savingTemplate?: boolean;
   onClose: () => void;
+  onMinimize?: () => void;
   onRefreshSimulation: () => void;
   onAddUnmappedField: (field: string) => void;
   onAssignSourceField: (sourcePath: string, targetColumn: string, transform?: string) => void;
@@ -56,6 +60,9 @@ const STANDARD_TRANSFORMS = [
   'to_bool',
   'json_dump',
   'join_comma',
+  'xhamster_keywords',
+  'xhamster_split_tags',
+  'split_tags',
   'strip',
   'lowercase',
   'uppercase',
@@ -77,6 +84,7 @@ export function MappingPreviewModal({
   defaultTemplateName = '',
   savingTemplate = false,
   onClose,
+  onMinimize,
   onRefreshSimulation,
   onAddUnmappedField,
   onAssignSourceField,
@@ -173,8 +181,8 @@ export function MappingPreviewModal({
   );
 
   const rowMappingRows = useMemo(
-    () => buildRowMappingSimulation(columns, mapping, activeRecord),
-    [columns, mapping, activeRecord],
+    () => buildRowMappingSimulation(columns, mapping, activeRecord, previewData?.endpoint),
+    [columns, mapping, activeRecord, previewData?.endpoint],
   );
 
   const unmappedSourceFields = useMemo(
@@ -193,6 +201,89 @@ export function MappingPreviewModal({
       sql_type: colMeta.get(k)?.sql_type || 'TEXT',
     }));
   }, [columns, records]);
+
+  const sourceFieldsCols = useMemo<SmartColumnDef<(typeof filteredSourceFields)[number]>[]>(
+    () => [
+      {key: 'source_path', label: 'Pole / kolumna ze źródła', defaultWidth: 220},
+      {key: 'sample_value', label: 'Przykładowa wartość z próbki', defaultWidth: 230},
+      {key: 'assigned_target_column', label: 'Docelowa kolumna bazy', defaultWidth: 240},
+      {key: 'assigned_transform', label: 'Transformacja', defaultWidth: 145},
+    ],
+    [],
+  );
+  const sourceFieldsTable = useSmartTable({
+    tableId: 'mapping_modal_source_fields',
+    columns: sourceFieldsCols,
+    rows: filteredSourceFields,
+  });
+
+  const rowMappingCols = useMemo<SmartColumnDef<(typeof rowMappingRows)[number]>[]>(
+    () => [
+      {key: 'source_path', label: 'Pole źródłowe (CSV / RSS / JSON)', defaultWidth: 200},
+      {key: 'raw_value', label: 'Wartość surowa z pliku', defaultWidth: 210},
+      {key: 'transform', label: 'Transformacja', defaultWidth: 120},
+      {key: 'target_column', label: 'Docelowa kolumna bazy', defaultWidth: 220},
+      {key: 'mapped_value', label: 'Wartość zapisana w bazie', defaultWidth: 230},
+    ],
+    [],
+  );
+  const rowMappingTable = useSmartTable({
+    tableId: 'mapping_modal_row_mapping',
+    columns: rowMappingCols,
+    rows: rowMappingRows,
+  });
+
+  const indexedRecords = useMemo(
+    () => records.map((rec, origIdx) => ({rec, origIdx})),
+    [records],
+  );
+  const dbTableCols = useMemo<SmartColumnDef<{rec: (typeof records)[number]; origIdx: number}>[]>(
+    () => [
+      {
+        key: 'row_num',
+        label: '#',
+        defaultWidth: 65,
+        sortValue: (r) => r.origIdx + 1,
+      },
+      ...populatedColumnList.map((col) => ({
+        key: col.col_name,
+        label: `${col.col_name} (${col.display_label})`,
+        defaultWidth: 170,
+        sortValue: (r: {rec: (typeof records)[number]; origIdx: number}) => {
+          const val = r.rec.mapped[col.col_name];
+          if (val === null || val === undefined) return '';
+          if (typeof val === 'number' || typeof val === 'boolean') return val;
+          return String(val);
+        },
+      })),
+    ],
+    [populatedColumnList],
+  );
+  const dbTable = useSmartTable({
+    tableId: 'mapping_modal_db_table',
+    columns: dbTableCols,
+    rows: indexedRecords,
+  });
+
+  const columnSummaryCols = useMemo<SmartColumnDef<(typeof columnSummary)[number]>[]>(
+    () => [
+      {key: 'col_name', label: 'Kolumna bazy (SQL)', defaultWidth: 200},
+      {
+        key: 'source_paths',
+        label: 'Źródła z pliku (CSV / RSS)',
+        defaultWidth: 220,
+        sortValue: (c) => c.source_paths.join(', '),
+      },
+      {key: 'coverage_pct', label: 'Wypełnienie próbki', defaultWidth: 150},
+      {key: 'sample_value', label: 'Przykładowa wartość po mapowaniu', defaultWidth: 240},
+    ],
+    [],
+  );
+  const columnSummaryTable = useSmartTable({
+    tableId: 'mapping_modal_columns_schema',
+    columns: columnSummaryCols,
+    rows: columnSummary,
+  });
 
   if (!open) return null;
 
@@ -265,14 +356,28 @@ export function MappingPreviewModal({
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Zamknij okno podglądu"
-            className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 cursor-pointer"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-2">
+            {onMinimize && (
+              <button
+                type="button"
+                onClick={onMinimize}
+                aria-label="Schowaj okno w tle"
+                title="Schowaj w tle (Minimalizuj)"
+                className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 cursor-pointer"
+              >
+                <Minimize2 className="h-4 w-4" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Zamknij okno podglądu"
+              title="Zamknij"
+              className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         {/* Summary Metrics & View Mode Tabs */}
@@ -397,8 +502,8 @@ export function MappingPreviewModal({
                 <div className="rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
                   <p className="font-semibold">Ostrzeżenia mapowania ({previewData.warnings.length}):</p>
                   <ul className="mt-1 list-disc space-y-0.5 pl-4">
-                    {previewData.warnings.map((w) => (
-                      <li key={w}>{w}</li>
+                    {previewData.warnings.map((w, wIdx) => (
+                      <li key={`${w}-${wIdx}`}>{w}</li>
                     ))}
                   </ul>
                 </div>
@@ -419,7 +524,12 @@ export function MappingPreviewModal({
                       >
                         {records.map((rec, idx) => {
                           const title = formatSimulationCellValue(
-                            rec.mapped.title ?? rec.raw.title ?? rec.mapped.external_id ?? `Rekord ${idx + 1}`,
+                            rec.mapped.display_name ??
+                              rec.raw.star_name ??
+                              rec.mapped.title ??
+                              rec.raw.title ??
+                              rec.mapped.external_id ??
+                              `Rekord ${idx + 1}`,
                             70,
                           );
                           return (
@@ -556,6 +666,7 @@ export function MappingPreviewModal({
                           Auto-dopasuj brakujące ({autoAssignableSuggestions.length})
                         </button>
                       )}
+                      <SmartTableColumnsButton table={sourceFieldsTable} compact />
                     </div>
                   </div>
 
@@ -564,21 +675,21 @@ export function MappingPreviewModal({
                     <table className="w-full border-collapse text-left text-xs">
                       <thead>
                         <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                          <th className="px-3 py-2.5 font-medium">Pole / kolumna ze źródła</th>
-                          <th className="px-3 py-2.5 font-medium">Przykładowa wartość z próbki</th>
-                          <th className="px-3 py-2.5 font-medium">Docelowa kolumna bazy</th>
-                          <th className="px-3 py-2.5 font-medium">Transformacja</th>
+                          <SmartTableTh table={sourceFieldsTable} colKey="source_path" />
+                          <SmartTableTh table={sourceFieldsTable} colKey="sample_value" />
+                          <SmartTableTh table={sourceFieldsTable} colKey="assigned_target_column" />
+                          <SmartTableTh table={sourceFieldsTable} colKey="assigned_transform" />
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {filteredSourceFields.length === 0 ? (
+                        {sourceFieldsTable.sortedRows.length === 0 ? (
                           <tr>
-                            <td colSpan={4} className="px-4 py-8 text-center text-xs text-slate-500">
+                            <td colSpan={Math.max(1, sourceFieldsTable.visibleColumns.length)} className="px-4 py-8 text-center text-xs text-slate-500">
                               Brak pól źródłowych spełniających wybrane kryteria filtrowania.
                             </td>
                           </tr>
                         ) : (
-                          filteredSourceFields.map((item) => {
+                          sourceFieldsTable.sortedRows.map((item, idx) => {
                             const hasCustomTransform =
                               item.assigned_transform &&
                               !STANDARD_TRANSFORMS.includes(
@@ -586,83 +697,121 @@ export function MappingPreviewModal({
                               );
                             return (
                               <tr
-                                key={item.source_path}
+                                key={`${item.source_path}-${idx}`}
                                 className={
                                   item.assigned_target_column
                                     ? 'bg-emerald-50/25 hover:bg-emerald-50/45'
                                     : 'hover:bg-slate-50/80'
                                 }
                               >
-                                <td className="px-3 py-2 align-top whitespace-nowrap">
-                                  <div className="font-mono text-[11px] font-semibold text-slate-900">
-                                    {item.source_path}
-                                  </div>
-                                  <div className="mt-0.5 text-[10px] text-slate-500 tabular-nums">
-                                    {item.populated_count} / {item.total_count} rek.
-                                    {item.rule_count > 1 ? ` · ${item.rule_count} reguły` : ''}
-                                  </div>
-                                </td>
-                                <td
-                                  className="max-w-[260px] truncate px-3 py-2 align-top text-slate-600"
-                                  title={item.sample_value}
-                                >
-                                  {item.sample_value}
-                                </td>
-                                <td className="px-3 py-2 align-top">
-                                  <select
-                                    aria-label={`Kolumna bazy dla ${item.source_path}`}
-                                    value={item.assigned_target_column}
-                                    onChange={(e) => handleFieldAssign(item.source_path, e.target.value)}
-                                    className={`w-full min-w-[210px] rounded border px-2 py-1 text-xs ${
-                                      item.assigned_target_column
-                                        ? 'border-emerald-300 bg-white font-medium text-slate-900'
-                                        : 'border-slate-300 bg-white text-slate-600'
-                                    }`}
-                                  >
-                                    <option value="">— Nie przypisuj —</option>
-                                    {columns.map((c) => (
-                                      <option key={c.col_name} value={c.col_name}>
-                                        {c.col_name} — {c.display_label} ({c.sql_type})
-                                      </option>
-                                    ))}
-                                  </select>
-                                  {!item.assigned_target_column && item.suggested_target_column && (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        handleFieldAssign(
-                                          item.source_path,
-                                          item.suggested_target_column,
-                                          item.suggested_transform,
-                                        )
-                                      }
-                                      className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 hover:text-indigo-900 cursor-pointer"
-                                    >
-                                      <Plus className="h-3 w-3" />
-                                      Przypisz sugerowane: <span className="font-mono">{item.suggested_target_column}</span>
-                                    </button>
-                                  )}
-                                </td>
-                                <td className="px-3 py-2 align-top">
-                                  <select
-                                    aria-label={`Transformacja dla ${item.source_path}`}
-                                    disabled={!item.assigned_target_column}
-                                    value={item.assigned_transform}
-                                    onChange={(e) =>
-                                      handleFieldAssign(item.source_path, item.assigned_target_column, e.target.value)
-                                    }
-                                    className="w-full min-w-[125px] rounded border border-slate-200 bg-white px-2 py-1 font-mono text-[11px] text-slate-800 disabled:bg-slate-100 disabled:text-slate-400"
-                                  >
-                                    {STANDARD_TRANSFORMS.map((t) => (
-                                      <option key={t} value={t}>
-                                        {t}
-                                      </option>
-                                    ))}
-                                    {hasCustomTransform && (
-                                      <option value={item.assigned_transform}>{item.assigned_transform}</option>
+                                {sourceFieldsTable.isColumnVisible('source_path') && (
+                                  <td className="px-3 py-2 align-top whitespace-nowrap">
+                                    <div className="font-mono text-[11px] font-semibold text-slate-900">
+                                      {item.source_path}
+                                    </div>
+                                    <div className="mt-0.5 text-[10px] text-slate-500 tabular-nums">
+                                      {item.populated_count} / {item.total_count} rek.
+                                      {item.rule_count > 1 ? ` · ${item.rule_count} reguły` : ''}
+                                    </div>
+                                    {item.davisporn_target && (
+                                      <div
+                                        className="mt-1 flex flex-wrap items-center gap-1 font-mono text-[10px] text-indigo-700"
+                                        title={[
+                                          item.davisporn_rule_id && `Reguła: ${item.davisporn_rule_id}`,
+                                          item.davisporn_null_policy && `Polityka NULL: ${item.davisporn_null_policy}`,
+                                        ]
+                                          .filter(Boolean)
+                                          .join(' · ')}
+                                      >
+                                        <span>{item.davisporn_target}</span>
+                                        {item.davisporn_entity_type ? (
+                                          <span className="rounded bg-indigo-50 px-1 text-indigo-800">
+                                            {item.davisporn_entity_type}
+                                          </span>
+                                        ) : null}
+                                        {item.davisporn_verification_status === 'unverified_catalog' ? (
+                                          <span className="rounded bg-amber-100 px-1 text-amber-800">unverified</span>
+                                        ) : null}
+                                      </div>
                                     )}
-                                  </select>
-                                </td>
+                                    {item.ddl_valid === false && item.ddl_error && (
+                                      <div className="mt-0.5 text-[10px] font-medium text-rose-700">
+                                        {item.ddl_error}
+                                      </div>
+                                    )}
+                                  </td>
+                                )}
+                                {sourceFieldsTable.isColumnVisible('sample_value') && (
+                                  <td
+                                    className="max-w-[260px] truncate px-3 py-2 align-top text-slate-600"
+                                    title={item.sample_value}
+                                  >
+                                    {item.sample_value}
+                                  </td>
+                                )}
+                                {sourceFieldsTable.isColumnVisible('assigned_target_column') && (
+                                  <td className="px-3 py-2 align-top">
+                                    <select
+                                      aria-label={`Kolumna bazy dla ${item.source_path}`}
+                                      value={item.assigned_target_column}
+                                      onChange={(e) => handleFieldAssign(item.source_path, e.target.value)}
+                                      className={`w-full min-w-[210px] rounded border px-2 py-1 text-xs ${
+                                        item.assigned_target_column
+                                          ? 'border-emerald-300 bg-white font-medium text-slate-900'
+                                          : 'border-slate-300 bg-white text-slate-600'
+                                      }`}
+                                    >
+                                      <option value="">— Nie przypisuj —</option>
+                                      {item.assigned_target_column &&
+                                        !columns.some((c) => c.col_name === item.assigned_target_column) && (
+                                          <option value={item.assigned_target_column}>{item.assigned_target_column}</option>
+                                        )}
+                                      {columns.map((c) => (
+                                        <option key={c.col_name} value={c.col_name}>
+                                          {c.col_name} — {c.display_label} ({c.sql_type})
+                                        </option>
+                                      ))}
+                                    </select>
+                                    {!item.assigned_target_column && item.suggested_target_column && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleFieldAssign(
+                                            item.source_path,
+                                            item.suggested_target_column,
+                                            item.suggested_transform,
+                                          )
+                                        }
+                                        className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 hover:text-indigo-900 cursor-pointer"
+                                      >
+                                        <Plus className="h-3 w-3" />
+                                        Przypisz sugerowane: <span className="font-mono">{item.suggested_target_column}</span>
+                                      </button>
+                                    )}
+                                  </td>
+                                )}
+                                {sourceFieldsTable.isColumnVisible('assigned_transform') && (
+                                  <td className="px-3 py-2 align-top">
+                                    <select
+                                      aria-label={`Transformacja dla ${item.source_path}`}
+                                      disabled={!item.assigned_target_column}
+                                      value={item.assigned_transform}
+                                      onChange={(e) =>
+                                        handleFieldAssign(item.source_path, item.assigned_target_column, e.target.value)
+                                      }
+                                      className="w-full min-w-[125px] rounded border border-slate-200 bg-white px-2 py-1 font-mono text-[11px] text-slate-800 disabled:bg-slate-100 disabled:text-slate-400"
+                                    >
+                                      {STANDARD_TRANSFORMS.map((t) => (
+                                        <option key={t} value={t}>
+                                          {t}
+                                        </option>
+                                      ))}
+                                      {hasCustomTransform && (
+                                        <option value={item.assigned_transform}>{item.assigned_transform}</option>
+                                      )}
+                                    </select>
+                                  </td>
+                                )}
                               </tr>
                             );
                           })
@@ -728,7 +877,12 @@ export function MappingPreviewModal({
                       >
                         {records.map((rec, idx) => {
                           const title = formatSimulationCellValue(
-                            rec.mapped.title ?? rec.raw.title ?? rec.mapped.external_id ?? `Rekord ${idx + 1}`,
+                            rec.mapped.display_name ??
+                              rec.raw.star_name ??
+                              rec.mapped.title ??
+                              rec.raw.title ??
+                              rec.mapped.external_id ??
+                              `Rekord ${idx + 1}`,
                             70,
                           );
                           return (
@@ -740,60 +894,91 @@ export function MappingPreviewModal({
                       </select>
                     </div>
 
-                    <span className="text-[11px] text-slate-500">
-                      Pokazuje dokładnie, jak pola CSV/RSS/JSON trafią do kolumn PostgreSQL
-                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[11px] text-slate-500">
+                        Pokazuje dokładnie, jak pola CSV/RSS/JSON trafią do kolumn PostgreSQL
+                      </span>
+                      <SmartTableColumnsButton table={rowMappingTable} compact />
+                    </div>
                   </div>
 
                   <div className="overflow-x-auto rounded-lg border border-slate-200">
                     <table className="w-full border-collapse text-left text-xs">
                       <thead>
                         <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                          <th className="px-3 py-2 font-medium">Pole źródłowe (CSV / RSS / JSON)</th>
-                          <th className="px-3 py-2 font-medium">Wartość surowa z pliku</th>
-                          <th className="px-3 py-2 font-medium">Transformacja</th>
-                          <th className="px-3 py-2 font-medium">Docelowa kolumna bazy</th>
-                          <th className="px-3 py-2 font-medium">Wartość zapisana w bazie</th>
+                          <SmartTableTh table={rowMappingTable} colKey="source_path" />
+                          <SmartTableTh table={rowMappingTable} colKey="raw_value" />
+                          <SmartTableTh table={rowMappingTable} colKey="transform" />
+                          <SmartTableTh table={rowMappingTable} colKey="target_column" />
+                          <SmartTableTh table={rowMappingTable} colKey="mapped_value" />
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {rowMappingRows.map((row, idx) => (
+                        {rowMappingTable.sortedRows.map((row, idx) => (
                           <tr
                             key={`${row.target_column}-${idx}`}
                             className={row.status === 'empty' ? 'bg-slate-50/40' : 'hover:bg-slate-50/70'}
                           >
-                            <td className="px-3 py-2 font-mono text-[11px] text-slate-800 whitespace-nowrap">
-                              {row.source_path ? (
-                                row.source_path
-                              ) : (
-                                <span className="font-sans text-[11px] text-indigo-700">Auto / Wzbogacone</span>
-                              )}
-                            </td>
-                            <td
-                              className="max-w-[220px] truncate px-3 py-2 text-slate-600"
-                              title={row.raw_value}
-                            >
-                              {row.raw_value}
-                            </td>
-                            <td className="px-3 py-2 font-mono text-[11px] text-slate-500 whitespace-nowrap">
-                              {row.transform || '—'}
-                            </td>
-                            <td className="px-3 py-2 whitespace-nowrap">
-                              <div className="font-mono text-[11px] font-semibold text-slate-900">
-                                {row.target_column}
-                              </div>
-                              <div className="text-[10px] text-slate-500">
-                                {row.display_label} · {row.sql_type}
-                              </div>
-                            </td>
-                            <td
-                              className={`max-w-[240px] truncate px-3 py-2 font-medium ${
-                                row.status === 'empty' ? 'text-slate-400' : 'text-emerald-800'
-                              }`}
-                              title={row.mapped_value}
-                            >
-                              {row.mapped_value}
-                            </td>
+                            {rowMappingTable.isColumnVisible('source_path') && (
+                              <td className="px-3 py-2 font-mono text-[11px] text-slate-800 whitespace-nowrap">
+                                {row.source_path ? (
+                                  row.source_path
+                                ) : (
+                                  <span className="font-sans text-[11px] text-indigo-700">Auto / Wzbogacone</span>
+                                )}
+                              </td>
+                            )}
+                            {rowMappingTable.isColumnVisible('raw_value') && (
+                              <td
+                                className="max-w-[220px] truncate px-3 py-2 text-slate-600"
+                                title={row.raw_value}
+                              >
+                                {row.raw_value}
+                              </td>
+                            )}
+                            {rowMappingTable.isColumnVisible('transform') && (
+                              <td className="px-3 py-2 font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                                {row.transform || '—'}
+                              </td>
+                            )}
+                            {rowMappingTable.isColumnVisible('target_column') && (
+                              <td className="px-3 py-2 whitespace-nowrap">
+                                <div className="font-mono text-[11px] font-semibold text-slate-900">
+                                  {row.target_column}
+                                </div>
+                                <div className="text-[10px] text-slate-500">
+                                  {row.display_label} · {row.sql_type}
+                                </div>
+                                {row.davisporn_target && (
+                                  <div
+                                    className="mt-0.5 font-mono text-[10px] text-indigo-700"
+                                    title={[
+                                      row.rule_id && `Reguła: ${row.rule_id}`,
+                                      row.null_policy && `Polityka NULL: ${row.null_policy}`,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' · ')}
+                                  >
+                                    {row.davisporn_target}
+                                    {row.entity_type ? ` [${row.entity_type}]` : ''}
+                                    {row.verification_status === 'unverified_catalog' ? ' · !unverified' : ''}
+                                  </div>
+                                )}
+                                {row.ddl_valid === false && row.ddl_error && (
+                                  <div className="mt-0.5 text-[10px] text-rose-700">{row.ddl_error}</div>
+                                )}
+                              </td>
+                            )}
+                            {rowMappingTable.isColumnVisible('mapped_value') && (
+                              <td
+                                className={`max-w-[240px] truncate px-3 py-2 font-medium ${
+                                  row.status === 'empty' ? 'text-slate-400' : 'text-emerald-800'
+                                }`}
+                                title={row.mapped_value}
+                              >
+                                {row.mapped_value}
+                              </td>
+                            )}
                           </tr>
                         ))}
                       </tbody>
@@ -803,101 +988,128 @@ export function MappingPreviewModal({
               )}
 
               {viewTab === 'db_table' && (
-                <div className="overflow-x-auto rounded-lg border border-slate-200">
-                  <table className="w-full border-collapse text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                        <th className="px-3 py-2 font-mono text-[11px] font-medium whitespace-nowrap">#</th>
-                        {populatedColumnList.map((col) => (
-                          <th key={col.col_name} className="px-3 py-2 whitespace-nowrap">
-                            <div className="font-mono text-[11px] font-semibold text-slate-900">{col.col_name}</div>
-                            <div className="text-[10px] font-normal text-slate-500">
-                              {col.display_label} ({col.sql_type})
-                            </div>
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200">
-                      {records.map((rec, i) => (
-                        <tr key={i} className="hover:bg-slate-50/70">
-                          <td className="px-3 py-2 font-mono text-[11px] text-slate-500 tabular-nums">{i + 1}</td>
-                          {populatedColumnList.map((col) => {
-                            const val = rec.mapped[col.col_name];
-                            const formatted = formatSimulationCellValue(val, 140);
-                            return (
-                              <td
-                                key={col.col_name}
-                                className={`max-w-[210px] truncate px-3 py-2 ${
-                                  formatted === '—' ? 'text-slate-400' : 'text-slate-800'
-                                }`}
-                                title={formatted}
-                              >
-                                {formatted}
-                              </td>
-                            );
-                          })}
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-500">
+                      Podgląd docelowych rekordów w tabeli SQL ({records.length})
+                    </span>
+                    <SmartTableColumnsButton table={dbTable} compact />
+                  </div>
+                  <div className="overflow-x-auto rounded-lg border border-slate-200">
+                    <table className="w-full border-collapse text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                          <SmartTableTh table={dbTable} colKey="row_num" className="font-mono text-[11px]" />
+                          {populatedColumnList.map((col) => (
+                            <SmartTableTh key={col.col_name} table={dbTable} colKey={col.col_name}>
+                              <div className="text-left">
+                                <div className="font-mono text-[11px] font-semibold text-slate-900">{col.col_name}</div>
+                                <div className="text-[10px] font-normal text-slate-500">
+                                  {col.display_label} ({col.sql_type})
+                                </div>
+                              </div>
+                            </SmartTableTh>
+                          ))}
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {dbTable.sortedRows.map(({rec, origIdx}) => (
+                          <tr key={origIdx} className="hover:bg-slate-50/70">
+                            {dbTable.isColumnVisible('row_num') && (
+                              <td className="px-3 py-2 font-mono text-[11px] text-slate-500 tabular-nums">{origIdx + 1}</td>
+                            )}
+                            {populatedColumnList.map((col) => {
+                              if (!dbTable.isColumnVisible(col.col_name)) return null;
+                              const val = rec.mapped[col.col_name];
+                              const formatted = formatSimulationCellValue(val, 140);
+                              return (
+                                <td
+                                  key={col.col_name}
+                                  className={`max-w-[210px] truncate px-3 py-2 ${
+                                    formatted === '—' ? 'text-slate-400' : 'text-slate-800'
+                                  }`}
+                                  title={formatted}
+                                >
+                                  {formatted}
+                                </td>
+                              );
+                            })}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               )}
 
               {viewTab === 'columns_schema' && (
                 <div className="space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-500">
+                      Pokrycie kolumn schematu SQL ({columnSummary.length})
+                    </span>
+                    <SmartTableColumnsButton table={columnSummaryTable} compact />
+                  </div>
                   <div className="overflow-x-auto rounded-lg border border-slate-200">
                     <table className="w-full border-collapse text-left text-xs">
                       <thead>
                         <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                          <th className="px-3 py-2 font-medium">Kolumna bazy (SQL)</th>
-                          <th className="px-3 py-2 font-medium">Źródła z pliku (CSV / RSS)</th>
-                          <th className="px-3 py-2 font-medium">Wypełnienie próbki</th>
-                          <th className="px-3 py-2 font-medium">Przykładowa wartość po mapowaniu</th>
+                          <SmartTableTh table={columnSummaryTable} colKey="col_name" />
+                          <SmartTableTh table={columnSummaryTable} colKey="source_paths" />
+                          <SmartTableTh table={columnSummaryTable} colKey="coverage_pct" />
+                          <SmartTableTh table={columnSummaryTable} colKey="sample_value" />
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {columnSummary.map((col) => (
+                        {columnSummaryTable.sortedRows.map((col) => (
                           <tr key={col.col_name} className="hover:bg-slate-50/70">
-                            <td className="px-3 py-2 whitespace-nowrap">
-                              <div className="font-mono text-[11px] font-semibold text-slate-900">{col.col_name}</div>
-                              <div className="text-[10px] text-slate-500">
-                                {col.display_label} · {col.sql_type}
-                              </div>
-                            </td>
-                            <td className="px-3 py-2 font-mono text-[11px] text-slate-700">
-                              {col.source_paths.length > 0 ? (
-                                col.source_paths.map((sp, idx) => (
-                                  <div key={`${sp}-${idx}`}>
-                                    {sp}
-                                    {col.transforms[idx] && col.transforms[idx] !== 'none'
-                                      ? ` (${col.transforms[idx]})`
-                                      : ''}
-                                  </div>
-                                ))
-                              ) : (
-                                <span className="font-sans text-slate-400">Brak przypisanej reguły</span>
-                              )}
-                            </td>
-                            <td className="px-3 py-2 font-mono text-[11px] tabular-nums whitespace-nowrap">
-                              <span
-                                className={
-                                  col.filled_count === 0
-                                    ? 'text-slate-400'
-                                    : col.filled_count === col.total_count
-                                      ? 'font-semibold text-emerald-700'
-                                      : 'font-semibold text-amber-700'
-                                }
+                            {columnSummaryTable.isColumnVisible('col_name') && (
+                              <td className="px-3 py-2 whitespace-nowrap">
+                                <div className="font-mono text-[11px] font-semibold text-slate-900">{col.col_name}</div>
+                                <div className="text-[10px] text-slate-500">
+                                  {col.display_label} · {col.sql_type}
+                                </div>
+                              </td>
+                            )}
+                            {columnSummaryTable.isColumnVisible('source_paths') && (
+                              <td className="px-3 py-2 font-mono text-[11px] text-slate-700">
+                                {col.source_paths.length > 0 ? (
+                                  col.source_paths.map((sp, idx) => (
+                                    <div key={`${sp}-${idx}`}>
+                                      {sp}
+                                      {col.transforms[idx] && col.transforms[idx] !== 'none'
+                                        ? ` (${col.transforms[idx]})`
+                                        : ''}
+                                    </div>
+                                  ))
+                                ) : (
+                                  <span className="font-sans text-slate-400">Brak przypisanej reguły</span>
+                                )}
+                              </td>
+                            )}
+                            {columnSummaryTable.isColumnVisible('coverage_pct') && (
+                              <td className="px-3 py-2 font-mono text-[11px] tabular-nums whitespace-nowrap">
+                                <span
+                                  className={
+                                    col.filled_count === 0
+                                      ? 'text-slate-400'
+                                      : col.filled_count === col.total_count
+                                        ? 'font-semibold text-emerald-700'
+                                        : 'font-semibold text-amber-700'
+                                  }
+                                >
+                                  {col.filled_count} / {col.total_count} ({col.coverage_pct}%)
+                                </span>
+                              </td>
+                            )}
+                            {columnSummaryTable.isColumnVisible('sample_value') && (
+                              <td
+                                className="max-w-[260px] truncate px-3 py-2 text-slate-700"
+                                title={col.sample_value}
                               >
-                                {col.filled_count} / {col.total_count} ({col.coverage_pct}%)
-                              </span>
-                            </td>
-                            <td
-                              className="max-w-[260px] truncate px-3 py-2 text-slate-700"
-                              title={col.sample_value}
-                            >
-                              {col.sample_value}
-                            </td>
+                                {col.sample_value}
+                              </td>
+                            )}
                           </tr>
                         ))}
                       </tbody>

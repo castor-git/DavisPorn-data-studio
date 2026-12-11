@@ -1,3 +1,4 @@
+import {deriveFeedLabel} from '../../shared/feedLabeling';
 import type {JobState} from '../types';
 
 export interface JobProgressInfo {
@@ -7,6 +8,7 @@ export interface JobProgressInfo {
 }
 
 export function formatMonitorEndpoint(endpoint: string): string {
+  if (endpoint === 'feed:pornhub_stars') return 'Pornhub Stars / Modelki';
   if (endpoint === 'feed:pornhub_db_stars') return 'Pornhub Stars (DB .ZIP)';
   if (endpoint === 'feed:pornhub_api') return 'Pornhub Webmasters API';
   if (endpoint === 'feed:pornhub_csv') return 'Pornhub DB (.ZIP CSV)';
@@ -27,6 +29,15 @@ export function formatMonitorEndpoint(endpoint: string): string {
   if (endpoint === 'bulk:ai_seo') return 'AI SEO Rewriter';
   if (endpoint.startsWith('feed:')) return `Feed ${endpoint.replace('feed:', '').toUpperCase()}`;
   return endpoint;
+}
+
+export function formatJobFeedName(
+  job: Pick<JobState, 'endpoint' | 'feed_label' | 'mode'>,
+): string {
+  if (job.feed_label && job.feed_label.trim()) {
+    return job.feed_label.trim();
+  }
+  return deriveFeedLabel(job.endpoint);
 }
 
 export function calculateJobProgressPct(job: JobState): JobProgressInfo {

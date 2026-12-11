@@ -21,6 +21,8 @@ interface PartnerFeedConfiguratorProps {
   batchSize: number;
   headInfo: FeedHeadInfo | null;
   checkingHead: boolean;
+  hideActionToggle?: boolean;
+  allowedFormats?: readonly KvsFeedFormat[];
   onChangeConfig: (patch: Partial<KvsFeedBuilderConfig>) => void;
   onChangeIdPrefixMode: (mode: 'domain' | 'raw') => void;
   onChangeRemovalAction: (action: 'mark_removed' | 'delete') => void;
@@ -36,6 +38,8 @@ export function PartnerFeedConfigurator({
   batchSize,
   headInfo,
   checkingHead,
+  hideActionToggle = false,
+  allowedFormats,
   onChangeConfig,
   onChangeIdPrefixMode,
   onChangeRemovalAction,
@@ -62,41 +66,45 @@ export function PartnerFeedConfigurator({
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="text-sm font-semibold text-slate-900">Konfigurator feedów partnerskich (13 serwisów KVS)</h2>
-        <div className="flex items-center gap-1 rounded-md bg-slate-100 p-0.5">
-          <button
-            type="button"
-            onClick={() =>
-              onChangeConfig({
-                action: 'videos',
-                csv_columns:
-                  config.csv_columns === KVS_DEFAULT_DELETED_COLUMNS
-                    ? KVS_DEFAULT_VIDEO_COLUMNS
-                    : config.csv_columns,
-              })
-            }
-            className={`rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              !isDeletedMode ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Pobierz wideo
-          </button>
-          <button
-            type="button"
-            onClick={() =>
-              onChangeConfig({
-                action: 'get_deleted',
-                csv_columns: KVS_DEFAULT_DELETED_COLUMNS,
-                feed_format: config.feed_format === 'streamrotator' ? 'streamrotator' : 'csv',
-              })
-            }
-            className={`rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              isDeletedMode ? 'bg-white text-rose-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Usunięte (get_deleted)
-          </button>
-        </div>
+        <h2 className="text-sm font-semibold text-slate-900">
+          Konfigurator feedów partnerskich (13 serwisów KVS){isDeletedMode ? ' — Usunięte' : ''}
+        </h2>
+        {!hideActionToggle && (
+          <div className="flex items-center gap-1 rounded-md bg-slate-100 p-0.5">
+            <button
+              type="button"
+              onClick={() =>
+                onChangeConfig({
+                  action: 'videos',
+                  csv_columns:
+                    config.csv_columns === KVS_DEFAULT_DELETED_COLUMNS
+                      ? KVS_DEFAULT_VIDEO_COLUMNS
+                      : config.csv_columns,
+                })
+              }
+              className={`rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                !isDeletedMode ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Pobierz wideo
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onChangeConfig({
+                  action: 'get_deleted',
+                  csv_columns: KVS_DEFAULT_DELETED_COLUMNS,
+                  feed_format: config.feed_format === 'streamrotator' ? 'streamrotator' : 'csv',
+                })
+              }
+              className={`rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                isDeletedMode ? 'bg-white text-rose-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Usunięte (get_deleted)
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Site selector + ID collision protection */}
@@ -144,7 +152,7 @@ export function PartnerFeedConfigurator({
             onChange={(e) => onChangeConfig({feed_format: e.target.value as KvsFeedFormat})}
             className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-2 font-mono text-xs text-slate-900"
           >
-            {(isDeletedMode ? (['csv', 'streamrotator'] as const) : KVS_FEED_FORMATS).map((fmt) => (
+            {(allowedFormats ?? (isDeletedMode ? (['csv', 'streamrotator'] as const) : KVS_FEED_FORMATS)).map((fmt) => (
               <option key={fmt} value={fmt}>
                 {fmt}
               </option>

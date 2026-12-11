@@ -40,6 +40,8 @@ import {
 } from '../types';
 import {GifGeneratorTab} from './GifGeneratorTab';
 import {VisionAnalysisTab} from './VisionAnalysisTab';
+import {type SmartColumnDef, useSmartTable} from '../utils/useSmartTable';
+import {SmartTableColumnsButton, SmartTableTh} from './common/SmartTableControls';
 
 interface BulkStudioProps {
   columns: SchemaColumn[];
@@ -91,6 +93,116 @@ interface EnrichPreviewResponse {
     matched_in: string[];
     next_value: string;
   }>;
+}
+
+function DedupClusterCard({
+  cluster,
+  isSelected,
+  onToggle,
+}: {
+  cluster: DedupClusterDto;
+  isSelected: boolean;
+  onToggle: () => void;
+}) {
+  const dedupCols = useMemo<SmartColumnDef<DedupClusterDto['items'][number]>[]>(
+    () => [
+      {
+        key: 'role',
+        label: 'Rola',
+        defaultWidth: 110,
+        sortValue: (item) => (item.external_id === cluster.canonical_external_id ? '0_kanoniczny' : '1_duplikat'),
+      },
+      {
+        key: 'id_source',
+        label: 'ID / Źródło',
+        defaultWidth: 210,
+        sortValue: (item) => `${item.external_id} ${item.source_site}`,
+      },
+      {key: 'title', label: 'Tytuł', defaultWidth: 260},
+      {key: 'length_sec', label: 'Długość', defaultWidth: 95, align: 'right'},
+      {key: 'metadata_score', label: 'Wynik metadanych', defaultWidth: 135, align: 'right'},
+    ],
+    [cluster.canonical_external_id],
+  );
+
+  const dedupTable = useSmartTable({
+    tableId: 'bulk_dedup_cluster_items',
+    columns: dedupCols,
+    rows: cluster.items,
+  });
+
+  return (
+    <div className="rounded-lg border border-slate-200 bg-white p-4">
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-3">
+        <label className="flex items-start gap-2.5 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={isSelected}
+            onChange={onToggle}
+            className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600"
+          />
+          <div>
+            <p className="text-xs font-semibold text-slate-900">{cluster.normalized_title}</p>
+            <p className="mt-0.5 font-mono text-[11px] text-slate-500">
+              Kanoniczny: <span className="text-emerald-700">{cluster.canonical_external_id}</span> · Duplikaty:{' '}
+              <span className="text-amber-700">{cluster.duplicate_external_ids.length}</span>
+            </p>
+          </div>
+        </label>
+        <SmartTableColumnsButton table={dedupTable} compact />
+      </div>
+
+      <div className="mt-3 overflow-x-auto">
+        <table className="w-full border-collapse text-left text-xs">
+          <thead>
+            <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
+              <SmartTableTh table={dedupTable} colKey="role" />
+              <SmartTableTh table={dedupTable} colKey="id_source" />
+              <SmartTableTh table={dedupTable} colKey="title" />
+              <SmartTableTh table={dedupTable} colKey="length_sec" />
+              <SmartTableTh table={dedupTable} colKey="metadata_score" />
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {dedupTable.sortedRows.map((item, idx) => {
+              const isCanonical = item.external_id === cluster.canonical_external_id;
+              return (
+                <tr key={`${item.external_id}-${idx}`} className={isCanonical ? 'bg-emerald-50/40' : ''}>
+                  {dedupTable.isColumnVisible('role') && (
+                    <td className="px-3 py-2 whitespace-nowrap font-semibold">
+                      {isCanonical ? (
+                        <span className="text-emerald-700">Kanoniczny</span>
+                      ) : (
+                        <span className="text-amber-700">Duplikat</span>
+                      )}
+                    </td>
+                  )}
+                  {dedupTable.isColumnVisible('id_source') && (
+                    <td className="px-3 py-2 font-mono text-[11px] text-slate-700 whitespace-nowrap">
+                      {item.external_id} · {item.source_site}
+                    </td>
+                  )}
+                  {dedupTable.isColumnVisible('title') && (
+                    <td className="px-3 py-2 max-w-[260px] truncate text-slate-900">{item.title}</td>
+                  )}
+                  {dedupTable.isColumnVisible('length_sec') && (
+                    <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600">
+                      {item.length_sec ? `${item.length_sec}s` : '—'}
+                    </td>
+                  )}
+                  {dedupTable.isColumnVisible('metadata_score') && (
+                    <td className="px-3 py-2 text-right font-mono tabular-nums font-semibold text-blue-700">
+                      {item.metadata_score}
+                    </td>
+                  )}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
 }
 
 export function BulkStudio({
@@ -294,6 +406,48 @@ export function BulkStudio({
   const [hcPreviewLoading, setHcPreviewLoading] = useState(false);
   const [hcPreview, setHcPreview] = useState<HealthCheckPreviewResponse | null>(null);
   const [hcEnqueuing, setHcEnqueuing] = useState(false);
+
+  const enrichPreviewColumns = useMemo<SmartColumnDef<EnrichPreviewResponse['preview_rows'][number]>[]>(
+    () => [
+      {key: 'title', label: 'ID / Tytuł', defaultWidth: 240},
+      {
+        key: 'matched_in',
+        label: 'Znaleziono w',
+        defaultWidth: 140,
+        sortValue: (row) => row.matched_in.join(', '),
+      },
+      {key: 'current_value', label: 'Obecnie', defaultWidth: 160},
+      {key: 'next_value', label: 'Nowa wartość', defaultWidth: 220},
+    ],
+    [],
+  );
+
+  const enrichPreviewTable = useSmartTable({
+    tableId: 'bulk_enrich_preview',
+    columns: enrichPreviewColumns,
+    rows: enrichPreview?.preview_rows ?? [],
+  });
+
+  const hcPreviewColumns = useMemo<SmartColumnDef<HealthCheckPreviewRowDto>[]>(
+    () => [
+      {key: 'title', label: 'Rekord', defaultWidth: 190},
+      {key: 'field', label: 'Pole', defaultWidth: 110},
+      {
+        key: 'status_code',
+        label: 'Status HTTP',
+        defaultWidth: 140,
+        sortValue: (row) => (row.ok ? 200 : row.status_code ?? 0),
+      },
+      {key: 'target_url', label: 'URL', defaultWidth: 240},
+    ],
+    [],
+  );
+
+  const hcPreviewTable = useSmartTable({
+    tableId: 'bulk_health_preview',
+    columns: hcPreviewColumns,
+    rows: hcPreview?.preview_rows ?? [],
+  });
 
   // 5. AI SEO Rewriter State
   const [seoLang, setSeoLang] = useState<'pl' | 'en' | 'de'>('pl');
@@ -1517,6 +1671,9 @@ export function BulkStudio({
                     : 'Uruchom podgląd testowy po lewej stronie, aby zobaczyć proponowane uzupełnienia bez zapisu.'}
                 </p>
               </div>
+              {enrichPreview && enrichPreview.preview_rows.length > 0 && (
+                <SmartTableColumnsButton table={enrichPreviewTable} compact />
+              )}
             </div>
 
             {!enrichPreview ? (
@@ -1534,35 +1691,43 @@ export function BulkStudio({
                 <table className="w-full border-collapse text-left text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                      <th className="px-4 py-2.5 font-medium">ID / Tytuł</th>
-                      <th className="px-4 py-2.5 font-medium">Znaleziono w</th>
-                      <th className="px-4 py-2.5 font-medium">Obecnie</th>
-                      <th className="px-4 py-2.5 font-medium">Nowa wartość</th>
+                      <SmartTableTh table={enrichPreviewTable} colKey="title" className="px-4" />
+                      <SmartTableTh table={enrichPreviewTable} colKey="matched_in" className="px-4" />
+                      <SmartTableTh table={enrichPreviewTable} colKey="current_value" className="px-4" />
+                      <SmartTableTh table={enrichPreviewTable} colKey="next_value" className="px-4" />
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200">
-                    {enrichPreview.preview_rows.map((row) => (
-                      <tr key={row.external_id} className="hover:bg-slate-50/70">
-                        <td className="px-4 py-2.5 max-w-[240px]">
-                          <p className="font-mono text-[11px] text-slate-500">{row.external_id}</p>
-                          <p className="truncate font-medium text-slate-900" title={row.title}>
-                            {row.title}
-                          </p>
-                        </td>
-                        <td className="px-4 py-2.5 font-mono text-[11px] text-slate-600">
-                          {row.matched_in.join(', ')}
-                        </td>
-                        <td className="px-4 py-2.5 max-w-[160px] truncate text-slate-400">
-                          {row.current_value || '— (puste)'}
-                        </td>
-                        <td className="px-4 py-2.5 max-w-[220px] font-medium text-emerald-700">
-                          <span className="inline-flex items-center gap-1">
-                            <ArrowRight className="h-3 w-3 shrink-0" />
-                            <span className="truncate" title={row.next_value}>
-                              {row.next_value}
+                    {enrichPreviewTable.sortedRows.map((row, idx) => (
+                      <tr key={`${row.external_id}-${idx}`} className="hover:bg-slate-50/70">
+                        {enrichPreviewTable.isColumnVisible('title') && (
+                          <td className="px-4 py-2.5 max-w-[240px]">
+                            <p className="font-mono text-[11px] text-slate-500">{row.external_id}</p>
+                            <p className="truncate font-medium text-slate-900" title={row.title}>
+                              {row.title}
+                            </p>
+                          </td>
+                        )}
+                        {enrichPreviewTable.isColumnVisible('matched_in') && (
+                          <td className="px-4 py-2.5 font-mono text-[11px] text-slate-600">
+                            {row.matched_in.join(', ')}
+                          </td>
+                        )}
+                        {enrichPreviewTable.isColumnVisible('current_value') && (
+                          <td className="px-4 py-2.5 max-w-[160px] truncate text-slate-400">
+                            {row.current_value || '— (puste)'}
+                          </td>
+                        )}
+                        {enrichPreviewTable.isColumnVisible('next_value') && (
+                          <td className="px-4 py-2.5 max-w-[220px] font-medium text-emerald-700">
+                            <span className="inline-flex items-center gap-1">
+                              <ArrowRight className="h-3 w-3 shrink-0" />
+                              <span className="truncate" title={row.next_value}>
+                                {row.next_value}
+                              </span>
                             </span>
-                          </span>
-                        </td>
+                          </td>
+                        )}
                       </tr>
                     ))}
                   </tbody>
@@ -1682,8 +1847,8 @@ export function BulkStudio({
               </div>
             ) : (
               <div className="divide-y divide-slate-200 text-xs">
-                {seoPreviewRows.map((row) => (
-                  <div key={row.external_id} className="space-y-1.5 p-4">
+                {seoPreviewRows.map((row, idx) => (
+                  <div key={`${row.external_id}-${idx}`} className="space-y-1.5 p-4">
                     <p className="font-mono text-[11px] text-slate-400">{row.external_id}</p>
                     <p className="text-slate-500 line-through">{row.original_title}</p>
                     <p className="font-semibold text-blue-700">{row.seo_title}</p>
@@ -1942,7 +2107,7 @@ export function BulkStudio({
                     <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                       {cluster.items.map((item, idx) => (
                         <div
-                          key={item.external_id}
+                          key={`${item.external_id}-${idx}`}
                           className={`rounded-md border p-2.5 text-xs ${
                             idx === 0 ? 'border-emerald-200 bg-emerald-50/40' : 'border-slate-200 bg-slate-50/50'
                           }`}
@@ -2030,77 +2195,21 @@ export function BulkStudio({
             </div>
           ) : (
             <div className="space-y-3">
-              {dedupResult.clusters.map((cluster) => {
-                const isSelected = selectedClusterIds.has(cluster.cluster_id);
-                return (
-                  <div key={cluster.cluster_id} className="rounded-lg border border-slate-200 bg-white p-4">
-                    <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-3">
-                      <label className="flex items-start gap-2.5 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={isSelected}
-                          onChange={() =>
-                            setSelectedClusterIds((prev) => {
-                              const next = new Set(prev);
-                              if (next.has(cluster.cluster_id)) next.delete(cluster.cluster_id);
-                              else next.add(cluster.cluster_id);
-                              return next;
-                            })
-                          }
-                          className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600"
-                        />
-                        <div>
-                          <p className="text-xs font-semibold text-slate-900">{cluster.normalized_title}</p>
-                          <p className="mt-0.5 font-mono text-[11px] text-slate-500">
-                            Kanoniczny: <span className="text-emerald-700">{cluster.canonical_external_id}</span> · Duplikaty:{' '}
-                            <span className="text-amber-700">{cluster.duplicate_external_ids.length}</span>
-                          </p>
-                        </div>
-                      </label>
-                    </div>
-
-                    <div className="mt-3 overflow-x-auto">
-                      <table className="w-full border-collapse text-left text-xs">
-                        <thead>
-                          <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                            <th className="px-3 py-2 font-medium">Rola</th>
-                            <th className="px-3 py-2 font-medium">ID / Źródło</th>
-                            <th className="px-3 py-2 font-medium">Tytuł</th>
-                            <th className="px-3 py-2 text-right font-medium">Długość</th>
-                            <th className="px-3 py-2 text-right font-medium">Wynik metadanych</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100">
-                          {cluster.items.map((item) => {
-                            const isCanonical = item.external_id === cluster.canonical_external_id;
-                            return (
-                              <tr key={item.external_id} className={isCanonical ? 'bg-emerald-50/40' : ''}>
-                                <td className="px-3 py-2 whitespace-nowrap font-semibold">
-                                  {isCanonical ? (
-                                    <span className="text-emerald-700">Kanoniczny</span>
-                                  ) : (
-                                    <span className="text-amber-700">Duplikat</span>
-                                  )}
-                                </td>
-                                <td className="px-3 py-2 font-mono text-[11px] text-slate-700 whitespace-nowrap">
-                                  {item.external_id} · {item.source_site}
-                                </td>
-                                <td className="px-3 py-2 max-w-[260px] truncate text-slate-900">{item.title}</td>
-                                <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600">
-                                  {item.length_sec ? `${item.length_sec}s` : '—'}
-                                </td>
-                                <td className="px-3 py-2 text-right font-mono tabular-nums font-semibold text-blue-700">
-                                  {item.metadata_score}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                );
-              })}
+              {dedupResult.clusters.map((cluster) => (
+                <DedupClusterCard
+                  key={cluster.cluster_id}
+                  cluster={cluster}
+                  isSelected={selectedClusterIds.has(cluster.cluster_id)}
+                  onToggle={() =>
+                    setSelectedClusterIds((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(cluster.cluster_id)) next.delete(cluster.cluster_id);
+                      else next.add(cluster.cluster_id);
+                      return next;
+                    })
+                  }
+                />
+              ))}
             </div>
           )}
         </div>
@@ -2214,13 +2323,18 @@ export function BulkStudio({
           </section>
 
           <section className="rounded-lg border border-slate-200 bg-white lg:col-span-7">
-            <div className="border-b border-slate-200 px-5 py-4">
-              <h2 className="text-sm font-semibold text-slate-900">Wynik testowej próbki linków</h2>
-              <p className="mt-0.5 text-xs text-slate-500 tabular-nums">
-                {hcPreview
-                  ? `Sprawdzono: ${hcPreview.checked_count} · Sprawne: ${hcPreview.ok_count} · Uszkodzone: ${hcPreview.broken_count}`
-                  : 'Uruchom próbkę po lewej stronie, aby przetestować losowe linki bez modyfikacji bazy.'}
-              </p>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-4">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">Wynik testowej próbki linków</h2>
+                <p className="mt-0.5 text-xs text-slate-500 tabular-nums">
+                  {hcPreview
+                    ? `Sprawdzono: ${hcPreview.checked_count} · Sprawne: ${hcPreview.ok_count} · Uszkodzone: ${hcPreview.broken_count}`
+                    : 'Uruchom próbkę po lewej stronie, aby przetestować losowe linki bez modyfikacji bazy.'}
+                </p>
+              </div>
+              {hcPreview && hcPreview.preview_rows.length > 0 && (
+                <SmartTableColumnsButton table={hcPreviewTable} compact />
+              )}
             </div>
             {!hcPreview ? (
               <div className="p-10 text-center text-xs text-slate-500">
@@ -2231,36 +2345,44 @@ export function BulkStudio({
                 <table className="w-full border-collapse text-left text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                      <th className="px-4 py-2.5 font-medium">Rekord</th>
-                      <th className="px-4 py-2.5 font-medium">Pole</th>
-                      <th className="px-4 py-2.5 font-medium">Status HTTP</th>
-                      <th className="px-4 py-2.5 font-medium">URL</th>
+                      <SmartTableTh table={hcPreviewTable} colKey="title" className="px-4" />
+                      <SmartTableTh table={hcPreviewTable} colKey="field" className="px-4" />
+                      <SmartTableTh table={hcPreviewTable} colKey="status_code" className="px-4" />
+                      <SmartTableTh table={hcPreviewTable} colKey="target_url" className="px-4" />
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200">
-                    {hcPreview.preview_rows.map((row, idx) => (
+                    {hcPreviewTable.sortedRows.map((row, idx) => (
                       <tr key={`${row.external_id}-${row.field}-${idx}`} className="hover:bg-slate-50/70">
-                        <td className="px-4 py-2 max-w-[180px]">
-                          <p className="font-mono text-[11px] text-slate-500 truncate">{row.external_id}</p>
-                          <p className="truncate font-medium text-slate-900">{row.title}</p>
-                        </td>
-                        <td className="px-4 py-2 font-mono text-[11px] text-slate-600 whitespace-nowrap">{row.field}</td>
-                        <td className="px-4 py-2 whitespace-nowrap">
-                          {row.ok ? (
-                            <span className="inline-flex items-center gap-1 font-medium text-emerald-700">
-                              <CheckCircle2 className="h-3.5 w-3.5" />
-                              OK ({row.status_code ?? 200})
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 font-medium text-rose-700">
-                              <XCircle className="h-3.5 w-3.5" />
-                              {row.error || `Błąd (${row.status_code ?? 'brak'})`}
-                            </span>
-                          )}
-                        </td>
-                        <td className="px-4 py-2 max-w-[220px] truncate font-mono text-[11px] text-slate-500" title={row.target_url}>
-                          {row.target_url}
-                        </td>
+                        {hcPreviewTable.isColumnVisible('title') && (
+                          <td className="px-4 py-2 max-w-[180px]">
+                            <p className="font-mono text-[11px] text-slate-500 truncate">{row.external_id}</p>
+                            <p className="truncate font-medium text-slate-900">{row.title}</p>
+                          </td>
+                        )}
+                        {hcPreviewTable.isColumnVisible('field') && (
+                          <td className="px-4 py-2 font-mono text-[11px] text-slate-600 whitespace-nowrap">{row.field}</td>
+                        )}
+                        {hcPreviewTable.isColumnVisible('status_code') && (
+                          <td className="px-4 py-2 whitespace-nowrap">
+                            {row.ok ? (
+                              <span className="inline-flex items-center gap-1 font-medium text-emerald-700">
+                                <CheckCircle2 className="h-3.5 w-3.5" />
+                                OK ({row.status_code ?? 200})
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 font-medium text-rose-700">
+                                <XCircle className="h-3.5 w-3.5" />
+                                {row.error || `Błąd (${row.status_code ?? 'brak'})`}
+                              </span>
+                            )}
+                          </td>
+                        )}
+                        {hcPreviewTable.isColumnVisible('target_url') && (
+                          <td className="px-4 py-2 max-w-[220px] truncate font-mono text-[11px] text-slate-500" title={row.target_url}>
+                            {row.target_url}
+                          </td>
+                        )}
                       </tr>
                     ))}
                   </tbody>
@@ -2541,12 +2663,12 @@ export function BulkStudio({
               ) : pickerRows.length === 0 ? (
                 <div className="p-8 text-center text-slate-500">Brak pasujących rekordów w bazie.</div>
               ) : (
-                pickerRows.map((r) => {
+                pickerRows.map((r, idx) => {
                   const extId = String(r.external_id || '');
                   const checked = selectedExternalIds.includes(extId);
                   return (
                     <label
-                      key={extId}
+                      key={`${extId}-${idx}`}
                       className="flex cursor-pointer items-center gap-3 px-5 py-2.5 hover:bg-slate-50"
                     >
                       <input

@@ -1,15 +1,15 @@
-import fs from 'fs';
 import {getApps, initializeApp} from 'firebase-admin/app';
 import {getAuth} from 'firebase-admin/auth';
+import firebaseConfig from '../../firebase-applet-config.json' with {type: 'json'};
 
-const firebaseConfig = JSON.parse(
-  fs.readFileSync(new URL('../../firebase-applet-config.json', import.meta.url), 'utf8'),
-) as {projectId?: string};
+const targetAppName = `firebase-admin-${firebaseConfig.projectId}`;
+const adminApp =
+  getApps().find((app) => app.options.projectId === firebaseConfig.projectId || app.name === targetAppName) ??
+  initializeApp(
+    {
+      projectId: firebaseConfig.projectId,
+    },
+    getApps().length ? targetAppName : undefined,
+  );
 
-if (!getApps().length) {
-  initializeApp({
-    projectId: firebaseConfig.projectId,
-  });
-}
-
-export const adminAuth = getAuth();
+export const adminAuth = getAuth(adminApp);

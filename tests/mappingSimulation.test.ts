@@ -214,4 +214,95 @@ describe('mappingSimulation utilities', () => {
     const unassigned = upsertMappingRuleForSourceField(customTransform, 'gender', '', SAMPLE_COLUMNS);
     expect(unassigned.some((r) => r.source_path === 'gender')).toBe(false);
   });
+
+  it('infers performer entity type and suggests dedicated performer columns without video collisions', async () => {
+    const {
+      auditPerformerMappingRules,
+      inferEntityTypeFromPreview,
+      RECOMMENDED_PORNHUB_PERFORMER_MAPPING,
+    } = await import('../src/utils/mappingSimulation');
+
+    const performerColumns: SchemaColumn[] = [
+      ...SAMPLE_COLUMNS,
+      {id: 9, col_name: 'url', display_label: 'URL', sql_type: 'TEXT', nullable: 1, default_value: null, is_visible: 1, is_system: 1, sort_order: 9, created_at: '2026-01-01T00:00:00Z'},
+      {id: 10, col_name: 'pornstars', display_label: 'Pornstars', sql_type: 'TEXT', nullable: 1, default_value: null, is_visible: 1, is_system: 1, sort_order: 10, created_at: '2026-01-01T00:00:00Z'},
+      {id: 11, col_name: 'api_status', display_label: 'Status', sql_type: 'TEXT', nullable: 1, default_value: null, is_visible: 1, is_system: 1, sort_order: 11, created_at: '2026-01-01T00:00:00Z'},
+      {id: 12, col_name: 'display_name', display_label: 'Nazwa wykonawcy', sql_type: 'TEXT', nullable: 1, default_value: null, is_visible: 0, is_system: 0, sort_order: 12, created_at: '2026-01-01T00:00:00Z'},
+      {id: 13, col_name: 'profile_url', display_label: 'URL profilu', sql_type: 'TEXT', nullable: 1, default_value: null, is_visible: 0, is_system: 0, sort_order: 13, created_at: '2026-01-01T00:00:00Z'},
+      {id: 14, col_name: 'profile_image', display_label: 'Avatar profilu', sql_type: 'TEXT', nullable: 1, default_value: null, is_visible: 0, is_system: 0, sort_order: 14, created_at: '2026-01-01T00:00:00Z'},
+      {id: 15, col_name: 'sample_frame', display_label: 'Klatka przykładowa', sql_type: 'TEXT', nullable: 1, default_value: null, is_visible: 0, is_system: 0, sort_order: 15, created_at: '2026-01-01T00:00:00Z'},
+      {id: 16, col_name: 'reported_video_count', display_label: 'Liczba filmów', sql_type: 'INTEGER', nullable: 1, default_value: null, is_visible: 0, is_system: 0, sort_order: 16, created_at: '2026-01-01T00:00:00Z'},
+      {id: 17, col_name: 'aliases', display_label: 'Aliasy', sql_type: 'TEXT', nullable: 1, default_value: null, is_visible: 0, is_system: 0, sort_order: 17, created_at: '2026-01-01T00:00:00Z'},
+      {id: 18, col_name: 'availability_status', display_label: 'Dostępność u dostawcy', sql_type: 'TEXT', nullable: 1, default_value: null, is_visible: 0, is_system: 0, sort_order: 18, created_at: '2026-01-01T00:00:00Z'},
+    ];
+
+    const performerPreview: PreviewResult = {
+      endpoint: 'feed:pornhub_stars',
+      preview_count: 1,
+      detected_fields: ['id', 'star_name', 'star_url', 'star_thumb', 'video_thumb_sample', 'models', 'videos_count_all', 'views', 'api_status', 'record_type'],
+      warnings: [],
+      meta: {},
+      records: [
+        {
+          raw: {
+            id: 'phstar:123',
+            record_type: 'star_profile',
+            star_name: 'Riley Reid',
+            star_url: 'https://www.pornhub.com/pornstar/riley-reid',
+            star_thumb: 'https://ei.phncdn.com/pics/pornstars/000/123.jpg',
+            video_thumb_sample: 'https://ei.phncdn.com/videos/2026/sample.jpg',
+            models: 'Riley Reid, Paige Riley',
+            videos_count_all: 420,
+            views: 420,
+            api_status: 'active',
+          },
+          mapped: {},
+        },
+      ],
+    };
+
+    expect(inferEntityTypeFromPreview(performerPreview)).toBe('performer');
+
+    expect(suggestTargetColumnForSourceField('star_name', performerColumns, undefined, 'performer').target_column).toBe('display_name');
+    expect(suggestTargetColumnForSourceField('star_url', performerColumns, undefined, 'performer').target_column).toBe('profile_url');
+    expect(suggestTargetColumnForSourceField('star_thumb', performerColumns, undefined, 'performer').target_column).toBe('profile_image');
+    expect(suggestTargetColumnForSourceField('video_thumb_sample', performerColumns, undefined, 'performer').target_column).toBe('sample_frame');
+    expect(suggestTargetColumnForSourceField('models', performerColumns, undefined, 'performer').target_column).toBe('aliases');
+    expect(suggestTargetColumnForSourceField('videos_count_all', performerColumns, undefined, 'performer')).toEqual({
+      target_column: 'reported_video_count',
+      transform: 'to_int',
+    });
+    expect(suggestTargetColumnForSourceField('views', performerColumns, undefined, 'performer')).toEqual({
+      target_column: 'reported_video_count',
+      transform: 'to_int',
+    });
+    expect(suggestTargetColumnForSourceField('api_status', performerColumns, undefined, 'performer').target_column).toBe('availability_status');
+    expect(suggestTargetColumnForSourceField('record_type', performerColumns, undefined, 'performer').target_column).toBe('');
+
+    // Detect broken mappings shown in the user's screenshot
+    const brokenScreenshotRules: MappingRule[] = [
+      {source_path: 'api_status', target_column: 'api_status', transform: 'none', enabled: true},
+      {source_path: 'id', target_column: 'external_id', transform: 'none', enabled: true},
+      {source_path: 'models', target_column: 'pornstars', transform: 'none', enabled: true},
+      {source_path: 'profile_image', target_column: 'thumb_url', transform: 'none', enabled: true},
+      {source_path: 'star_name', target_column: 'title', transform: 'none', enabled: true},
+      {source_path: 'star_thumb', target_column: 'thumb_url', transform: 'none', enabled: true},
+      {source_path: 'star_url', target_column: 'url', transform: 'none', enabled: true},
+      {source_path: 'thumb_url', target_column: 'thumb_url', transform: 'none', enabled: true},
+      {source_path: 'title', target_column: 'title', transform: 'none', enabled: true},
+      {source_path: 'url', target_column: 'url', transform: 'none', enabled: true},
+      {source_path: 'videos_count_all', target_column: 'views', transform: 'to_int', enabled: true},
+      {source_path: 'views', target_column: 'views', transform: 'to_int', enabled: true},
+    ];
+
+    const issues = auditPerformerMappingRules(brokenScreenshotRules);
+    expect(issues.length).toBeGreaterThanOrEqual(5);
+    expect(issues.some((i) => i.recommended_target === 'display_name')).toBe(true);
+    expect(issues.some((i) => i.recommended_target === 'profile_image')).toBe(true);
+    expect(issues.some((i) => i.recommended_target === 'reported_video_count')).toBe(true);
+    expect(issues.some((i) => i.recommended_target === 'aliases')).toBe(true);
+
+    // Recommended mapping passes cleanly with zero issues
+    expect(auditPerformerMappingRules(RECOMMENDED_PORNHUB_PERFORMER_MAPPING)).toEqual([]);
+  });
 });

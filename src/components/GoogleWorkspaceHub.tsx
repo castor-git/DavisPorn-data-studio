@@ -33,6 +33,8 @@ import {
   writeSpreadsheetRows,
 } from '../lib/googleWorkspace';
 import {type VideoStats} from '../types';
+import {type SmartColumnDef, useSmartTable} from '../utils/useSmartTable';
+import {SmartTableColumnsButton, SmartTableTh} from './common/SmartTableControls';
 import {GoogleSignInButton} from './GoogleSignInButton';
 
 interface GoogleWorkspaceHubProps {
@@ -381,6 +383,22 @@ export function GoogleWorkspaceHub({onNotify}: GoogleWorkspaceHubProps) {
   }
 
   const sheetColumnHeaders = useMemo(() => sheetRows[0] || [], [sheetRows]);
+  const sheetDataRows = useMemo(() => sheetRows.slice(1), [sheetRows]);
+  const sheetCols = useMemo<SmartColumnDef<string[]>[]>(
+    () =>
+      sheetColumnHeaders.map((cell, i) => ({
+        key: `col_${i}`,
+        label: cell || `Kolumna ${i + 1}`,
+        defaultWidth: 155,
+        sortValue: (row) => row[i] ?? '',
+      })),
+    [sheetColumnHeaders],
+  );
+  const sheetTable = useSmartTable({
+    tableId: 'gworkspace_sheets_preview',
+    columns: sheetCols,
+    rows: sheetDataRows,
+  });
 
   async function handleSaveSheetColumnAsList() {
     const cleanName = sheetListName.trim();
@@ -929,7 +947,7 @@ export function GoogleWorkspaceHub({onNotify}: GoogleWorkspaceHubProps) {
           </section>
 
           <section className="rounded-lg border border-slate-200 bg-white lg:col-span-8">
-            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-4">
               <div>
                 <h2 className="text-sm font-semibold text-slate-900">
                   {sheetMeta ? `${sheetMeta.title} — ${selectedTabTitle}` : 'Podgląd danych z Google Sheets'}
@@ -940,6 +958,7 @@ export function GoogleWorkspaceHub({onNotify}: GoogleWorkspaceHubProps) {
                     : 'Wybierz arkusz przez Google Picker lub utwórz nowy arkusz z rekordami bazy.'}
                 </p>
               </div>
+              {sheetCols.length > 0 && <SmartTableColumnsButton table={sheetTable} compact />}
             </div>
 
             {sheetsLoading ? (
@@ -949,23 +968,24 @@ export function GoogleWorkspaceHub({onNotify}: GoogleWorkspaceHubProps) {
             ) : (
               <div className="max-h-[540px] overflow-auto">
                 <table className="w-full border-collapse text-left text-xs">
-                  <thead className="sticky top-0 bg-slate-50">
+                  <thead className="sticky top-0 z-10 bg-slate-50">
                     <tr className="border-b border-slate-200 text-slate-700">
-                      {(sheetRows[0] || []).map((cell, i) => (
-                        <th key={i} className="px-3.5 py-2.5 font-semibold whitespace-nowrap">
-                          {cell || `Kolumna ${i + 1}`}
-                        </th>
+                      {sheetCols.map((col) => (
+                        <SmartTableTh key={col.key} table={sheetTable} colKey={col.key} />
                       ))}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200">
-                    {sheetRows.slice(1).map((row, rIdx) => (
+                    {sheetTable.sortedRows.map((row, rIdx) => (
                       <tr key={rIdx} className="hover:bg-slate-50/70">
-                        {(sheetRows[0] || []).map((_, cIdx) => (
-                          <td key={cIdx} className="max-w-[240px] truncate px-3.5 py-2 text-slate-700" title={row[cIdx] || ''}>
-                            {row[cIdx] || '—'}
-                          </td>
-                        ))}
+                        {sheetCols.map((col, cIdx) => {
+                          if (!sheetTable.isColumnVisible(col.key)) return null;
+                          return (
+                            <td key={col.key} className="max-w-[240px] truncate px-3.5 py-2 text-slate-700" title={row[cIdx] || ''}>
+                              {row[cIdx] || '—'}
+                            </td>
+                          );
+                        })}
                       </tr>
                     ))}
                   </tbody>
